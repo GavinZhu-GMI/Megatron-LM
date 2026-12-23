@@ -137,10 +137,19 @@ class TestDynamicEngineSinkAttention(DynamicInferenceEngineTestBase):
         run, which can only happen if
         ``_get_inference_softmax_offset()`` returned a non-None tensor
         *and* a flash-attn branch actually retrieved + applied an LSE.
+        FlashAttention-4 has no rescale: there the kernel must be given the sink.
         """
+        from megatron.core.transformer import attention
         from megatron.core.transformer.attention import Attention
 
-        call_counts = {"varlen": 0, "bshd": 0}
+        call_counts = {"varlen": 0, "bshd": 0, "fa4_sink": 0}
+        orig_fa4 = attention.flash_attn4_varlen_func
+
+        def wrap_fa4(*args, **kwargs):
+            call_counts["fa4_sink"] += kwargs["learnable_sink"] is not None
+            return orig_fa4(*args, **kwargs)
+
+        monkeypatch.setattr(attention, "flash_attn4_varlen_func", wrap_fa4)
         orig_varlen = Attention._apply_sink_softmax_correction_varlen
         orig_bshd = Attention._apply_sink_softmax_correction_bshd
 
@@ -175,10 +184,10 @@ class TestDynamicEngineSinkAttention(DynamicInferenceEngineTestBase):
         # whether the workload was decode-only (bshd) or mixed
         # prefill+decode (varlen); the test fixture exercises both at
         # different steps, so we don't pin which counter increments.
-        total_calls = call_counts["varlen"] + call_counts["bshd"]
+        total_calls = sum(call_counts.values())
         assert total_calls > 0, (
-            f"Neither sink-rescale helper was called during the dynamic "
+            f"No sink-rescale helper or FlashAttention-4 sink was used during the dynamic "
             f"engine run with softmax_type='off-by-one' "
-            f"({call_counts!r}). The post-hoc LSE rescale is not being "
+            f"({call_counts!r}). The sink is not being "
             f"wired through Attention.flash_decode_and_prefill()."
         )
