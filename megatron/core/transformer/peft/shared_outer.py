@@ -376,12 +376,14 @@ class SharedOuterGroupedExpertAdapter(nn.Module):
             # Shared A → activation → per-expert B.
             x = self.linear_in(x, offs)
             x = self.activation(x)
-            x = x * scale
+            if scale != 1:
+                x = x * scale
             return self.linear_out(x, offs)
         # Per-expert A → activation → shared B.
         (x,) = self.linear_in(x, offs)
         x = self.activation(x)
-        x = x * scale
+        if scale != 1:
+            x = x * scale
         return [self.linear_out(x, offs)]
 
     def sharded_state_dict(
