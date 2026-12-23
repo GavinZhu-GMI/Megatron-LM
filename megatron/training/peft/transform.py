@@ -8,6 +8,7 @@ import torch
 from torch import nn
 
 from megatron.core.distributed import finalize_model_grads
+from megatron.core.inference.moe import InferenceGroupedGemmBackend
 from megatron.core.tensor_parallel import ColumnParallelLinear, RowParallelLinear
 from megatron.core.transformer.module import mark_keep_in_fp32
 from megatron.core.transformer.moe.router import TopKRouter
@@ -35,6 +36,33 @@ from .config import LoRAConfig
 from .utils import matches, selected_components
 
 
+def _check_inference_optimized(module, path, config, pg_collection):
+    """Refuse what the inference_optimized kernels would compute without the adapter."""
+    if pg_collection.tp.size() > 1:
+        raise NotImplementedError(
+            "LoRA with transformer_impl='inference_optimized' requires tensor parallel size 1: "
+            "the fused reduce-scatter, norm and all-gather bypasses the adapter"
+        )
+    if module.config.fp8:
+        raise NotImplementedError(
+            "LoRA with transformer_impl='inference_optimized' does not support FP8"
+        )
+    if not is_expert_linear(path):
+        return
+    if not (is_grouped_expert_linear(path) and config.experts_shared_outer_loras):
+        raise NotImplementedError(
+            "Routed expert LoRA with transformer_impl='inference_optimized' requires grouped "
+            "experts and experts_shared_outer_loras=True"
+        )
+    backend = InferenceGroupedGemmBackend.from_config(module.config.inference_grouped_gemm_backend)
+    if backend != InferenceGroupedGemmBackend.TORCH:
+        raise NotImplementedError(
+            "Routed expert LoRA requires inference_grouped_gemm_backend='torch', got "
+            f"'{module.config.inference_grouped_gemm_backend}': the other expert kernels take "
+            "no adapter"
+        )
+
+
 def _wrap(module, path, components, config, pg_collection):
     if isinstance(module, TopKRouter):
         raise NotImplementedError("Router LoRA is not yet supported")
@@ -55,12 +83,9 @@ def _wrap(module, path, components, config, pg_collection):
             adapter, config.lora_B_init_method, config.dim, module.out_features
         )(adapter.linear_out.weight)
         return LoRALinear(module, adapter, pg_collection=pg_collection)
-    if getattr(module.config, "transformer_impl", None) == "inference_optimized":
-        raise NotImplementedError(
-            "LoRA does not support transformer_impl='inference_optimized'; "
-            "use transformer_engine so adapters receive the normalized input"
-        )
     expert = is_expert_linear(path)
+    if getattr(module.config, "transformer_impl", None) == "inference_optimized":
+        _check_inference_optimized(module, path, config, pg_collection)
     if expert and module.config.moe_megakernel_backend is not None:
         raise NotImplementedError(
             "Routed expert LoRA does not support moe_megakernel_backend; "

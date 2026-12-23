@@ -3,6 +3,7 @@
 """Shared-outer adapters preserve mixed expert layouts and synchronized updates."""
 
 import math
+from functools import partial
 
 import pytest
 import torch
@@ -432,3 +433,40 @@ def test_separate_gate_up_needs_shared_outer_adapters():
     """Without shared-outer adapters the setting has no effect, so it must not pass silently."""
     with pytest.raises(ValueError, match="requires experts_shared_outer_loras"):
         LoRAConfig(experts_shared_outer_separate_gate_up=True).validate()
+
+
+def _receive(arrived, module, _inputs):
+    module.weight.data.copy_(arrived)
+
+
+@pytest.mark.parametrize("side", ["fc1", "fc1_separate", "fc2"])
+def test_weights_are_read_through_their_modules(side):
+    """With overlap_param_gather a module's forward pre-hook waits for its weights to arrive.
+
+    Catches a forward that reads ``module.weight`` without calling the module: it would train on
+    the weights of before the optimizer step, and raise nothing.
+    """
+    Utils.initialize_model_parallel()
+    try:
+        model_parallel_cuda_manual_seed(123)
+        adapter = SharedOuterGroupedExpertAdapter(
+            16,
+            32,
+            8,
+            num_local_experts=2,
+            base_linear_name="mlp.experts.linear_fc",
+            row_init_method="normal",
+            input_is_parallel=side == "fc2",
+            params_dtype=torch.bfloat16,
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+            separate_gate_up=side == "fc1_separate",
+        ).cuda()
+        x = torch.randn(12, 16, device="cuda", dtype=torch.bfloat16)
+        want = adapter(x, [5, 7])
+        for module in (adapter.linear_in, adapter.linear_out):
+            arrived = module.weight.detach().clone()
+            module.weight.data.fill_(float("nan"))
+            module.register_forward_pre_hook(partial(_receive, arrived))
+        assert torch.equal(adapter(x, [5, 7]), want)
+    finally:
+        Utils.destroy_model_parallel()

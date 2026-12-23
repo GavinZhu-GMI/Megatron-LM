@@ -173,22 +173,12 @@ class LoRALinearSplitQKV(AdapterWrapper):
         heads_per_group = head_num // num_query_groups
 
         leading_shape = query.shape[:-1]
-        query = query.reshape(-1, head_num, head_size)
-        key = key.reshape(-1, num_query_groups, head_size)
-        value = value.reshape(-1, num_query_groups, head_size)
-
-        qkv_chunks = []
-        for i in range(num_query_groups):
-            q_group = query[:, i * heads_per_group : (i + 1) * heads_per_group, :]
-            k_group = key[:, i : i + 1, :]
-            v_group = value[:, i : i + 1, :]
-            qkv_chunks.append(q_group)
-            if config.attention_output_gate:
-                # Core packs each group as Q, gate, K, V. Canonical LoRA leaves gates unchanged.
-                qkv_chunks.append(torch.zeros_like(q_group))
-            qkv_chunks.extend([k_group, v_group])
-
-        qkv = torch.cat(qkv_chunks, dim=1)
+        query = query.reshape(-1, num_query_groups, heads_per_group, head_size)
+        key = key.reshape(-1, num_query_groups, 1, head_size)
+        value = value.reshape(-1, num_query_groups, 1, head_size)
+        # Core packs each group as Q, gate, K, V. Canonical LoRA leaves gates unchanged.
+        gate = [torch.zeros_like(query)] if config.attention_output_gate else []
+        qkv = torch.cat([query, *gate, key, value], dim=2)
         return qkv.reshape(*leading_shape, -1)
 
     def forward(

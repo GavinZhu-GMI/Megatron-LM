@@ -49,6 +49,7 @@ class PackedPerExpertLinear(nn.Module):
     ``linear_in.weight`` / ``linear_out.weight`` checkpoint layout.
     Forward dispatches all local experts through `torch._grouped_mm`,
     including empty experts, without a rank-dependent sequence of GEMM launches.
+    With ``diagonal_blocks=n`` it reads only the n equal diagonal blocks of each weight.
     """
 
     def __init__(
@@ -61,8 +62,10 @@ class PackedPerExpertLinear(nn.Module):
         dtype: Optional[torch.dtype] = None,
         device: Optional[torch.device] = None,
         pg_collection: ProcessGroupCollection,
+        diagonal_blocks: int = 1,
     ) -> None:
         super().__init__()
+        self.diagonal_blocks = diagonal_blocks
         if not hasattr(torch, "_grouped_mm"):
             raise RuntimeError("PackedPerExpertLinear requires torch._grouped_mm (torch >= 2.9).")
         if dtype not in (torch.float16, torch.bfloat16):
@@ -100,15 +103,25 @@ class PackedPerExpertLinear(nn.Module):
             m_splits_i32 = torch.tensor(m_splits, device=device, dtype=torch.int32)
         return torch.cumsum(m_splits_i32, dim=0, dtype=torch.int32)
 
-    def forward(
-        self, x: torch.Tensor, m_splits: list[int] | torch.Tensor
-    ) -> Tuple[torch.Tensor, None]:
-        """Apply each expert's weight to its token group, returning no bias."""
+    def forward(self, x: torch.Tensor, offs: torch.Tensor) -> list[torch.Tensor]:
+        """Apply each expert's weight to its token group; one output per diagonal block.
+
+        ``offs`` holds the end offset of each group (see :meth:`grouped_mm_offsets`).
+        """
         # torch._grouped_mm expects mat2 as [num_groups, K, N]; our weight is
         # [N_local, out, in] so transpose the last two dims.
-        offs = self.grouped_mm_offsets(m_splits, x.device)
-        out = torch._grouped_mm(x, self.weight.transpose(1, 2), offs=offs)
-        return out, None
+        rows = self.out_features // self.diagonal_blocks
+        columns = self.in_features // self.diagonal_blocks
+        return [
+            torch._grouped_mm(
+                x[..., i * columns : (i + 1) * columns],
+                self.weight[
+                    :, i * rows : (i + 1) * rows, i * columns : (i + 1) * columns
+                ].transpose(1, 2),
+                offs=offs,
+            )
+            for i in range(self.diagonal_blocks)
+        ]
 
     def sharded_state_dict(
         self, prefix: str = "", sharded_offsets: Tuple = (), metadata: Optional[Dict] = None
@@ -124,6 +137,28 @@ class PackedPerExpertLinear(nn.Module):
                 pg_collection=self.pg_collection,
             )
         }
+
+
+class _OneGroupForward:
+    """Forward of a shared weight: one group that ends at the last expert's end offset.
+
+    The adapter calls the module, not a function of its weight: a DDP forward pre-hook waits there
+    for the weight when ``overlap_param_gather`` is on.
+    """
+
+    weight: torch.Tensor
+
+    def forward(self, x: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
+        """Apply the ``[out, in]`` weight to the rows of every expert."""
+        return torch._grouped_mm(x, self.weight.t().unsqueeze(0), offs=offs[-1:])
+
+
+class _SharedColumnLinear(_OneGroupForward, ColumnParallelLinear):
+    """The shared A of fc1; expert tensor parallel size 1."""
+
+
+class _SharedRowLinear(_OneGroupForward, RowParallelLinear):
+    """The shared B of fc2; expert tensor parallel size 1."""
 
 
 class SharedOuterGroupedExpertAdapter(nn.Module):
@@ -251,7 +286,7 @@ class SharedOuterGroupedExpertAdapter(nn.Module):
         )
         if self._is_fc1:
             # Shared A (hidden → rank); per-expert B (rank → 2*intermediate).
-            self.linear_in = ColumnParallelLinear(
+            self.linear_in = _SharedColumnLinear(
                 in_features,
                 fc1_width,
                 config=model_parallel_config,
@@ -269,6 +304,7 @@ class SharedOuterGroupedExpertAdapter(nn.Module):
                 device=params_device,
                 dtype=params_dtype or model_parallel_config.params_dtype,
                 pg_collection=self.pg_collection,
+                diagonal_blocks=2 if separate_gate_up else 1,
             )
             if separate_gate_up:
                 # The forward never reads these blocks, but a merge does.
@@ -287,7 +323,7 @@ class SharedOuterGroupedExpertAdapter(nn.Module):
                 dtype=params_dtype or model_parallel_config.params_dtype,
                 pg_collection=self.pg_collection,
             )
-            self.linear_out = RowParallelLinear(
+            self.linear_out = _SharedRowLinear(
                 dim,
                 out_features,
                 config=model_parallel_config,
@@ -316,40 +352,37 @@ class SharedOuterGroupedExpertAdapter(nn.Module):
             raise ValueError("Shared-outer LoRA requires grouped expert token splits")
         if self.dropout_position == "pre":
             x = self.dropout(x)
+        x = torch.cat(
+            self.forward_grouped(x, PackedPerExpertLinear.grouped_mm_offsets(m_splits, x.device)),
+            dim=-1,
+        )
+        if self.dropout_position == "post":
+            x = self.dropout(x)
+        return x
 
+    def forward_grouped(self, x: torch.Tensor, offs: torch.Tensor) -> list[torch.Tensor]:
+        """The adapter without dropout, as column blocks ``[gate, up]`` or one full-width block.
+
+        ``offs`` holds the end offset of each expert's group (int32). The inference expert kernel
+        calls this with a buffer longer than ``offs[-1]``: every matrix product, the shared one
+        too, is a grouped GEMM that stops there. Training takes the same path, because another
+        GEMM kernel may round differently.
+        """
         # Scale the rank-sized bottleneck rather than the full-width output. Both
         # output projections are bias-free, so this is exact and avoids allocating
         # a second output-sized temporary.
         scale = self.alpha / self.dim
         if self._is_fc1:
             # Shared A → activation → per-expert B.
-            x, _ = self.linear_in(x)
+            x = self.linear_in(x, offs)
             x = self.activation(x)
             x = x * scale
-            if self.separate_gate_up:
-                weight = self.linear_out.weight
-                half = weight.shape[1] // 2
-                offs = PackedPerExpertLinear.grouped_mm_offsets(m_splits, x.device)
-                gate = torch._grouped_mm(
-                    x[..., : self.dim], weight[:, :half, : self.dim].transpose(1, 2), offs=offs
-                )
-                up = torch._grouped_mm(
-                    x[..., self.dim :], weight[:, half:, self.dim :].transpose(1, 2), offs=offs
-                )
-                x = torch.cat([gate, up], dim=-1)
-            else:
-                x, _ = self.linear_out(x, m_splits)
-        else:
-            # Per-expert A → activation → shared B.
-            x, _ = self.linear_in(x, m_splits)
-            x = self.activation(x)
-            x = x * scale
-            x, _ = self.linear_out(x)
-
-        if self.dropout_position == "post":
-            x = self.dropout(x)
-
-        return x
+            return self.linear_out(x, offs)
+        # Per-expert A → activation → shared B.
+        (x,) = self.linear_in(x, offs)
+        x = self.activation(x)
+        x = x * scale
+        return [self.linear_out(x, offs)]
 
     def sharded_state_dict(
         self, prefix: str = "", sharded_offsets: Tuple = (), metadata: Optional[Dict] = None

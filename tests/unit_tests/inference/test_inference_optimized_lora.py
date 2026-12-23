@@ -1,0 +1,204 @@
+# Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+"""LoRA in the inference_optimized model: same bits as the training model, or a refusal."""
+
+import dataclasses
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+from megatron.core.inference.moe.activations import add_used_rows_
+from megatron.core.inference.utils import InferenceMode
+from megatron.core.models.gpt.gpt_layer_specs import get_gpt_decoder_block_spec
+from megatron.core.models.gpt.gpt_model import GPTModel
+from megatron.core.models.gpt.moe_module_specs import get_inference_optimized_moe_spec
+from megatron.core.process_groups_config import ProcessGroupCollection
+from megatron.core.resharding.refit import clear_all_caches, swap_model_weights
+from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
+from megatron.core.transformer.custom_layers.batch_invariant_kernels import set_batch_invariant_mode
+from megatron.core.transformer.enums import AttnBackend
+from megatron.core.transformer.moe.token_dispatcher_inference import (
+    InferenceAllGatherDispatcherBase,
+    NVLSAllGatherVDispatcher,
+)
+from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.training.peft import LoRAConfig
+from megatron.training.peft.transform import apply_lora
+from tests.unit_tests.test_utilities import Utils
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+
+PEFT = LoRAConfig(
+    target_modules=["linear_qkv", "linear_proj", "linear_fc1", "linear_fc2"],
+    dim=8,
+    alpha=16,
+    lora_B_init_method="normal",
+    canonical_qkv_projections=True,
+    experts_shared_outer_loras=True,
+    experts_shared_outer_separate_gate_up=True,
+)
+
+
+@pytest.fixture(params=[1, 2], ids=["ep1", "ep2"])
+def ep_size(request):
+    if Utils.world_size % request.param:
+        pytest.skip(f"needs a multiple of {request.param} ranks")
+    Utils.initialize_model_parallel(
+        expert_model_parallel_size=request.param, expert_tensor_parallel_size=1
+    )
+    model_parallel_cuda_manual_seed(123)
+    if request.param == 1:
+        InferenceAllGatherDispatcherBase.allocate_valid_tokens_tensor()
+    else:
+        NVLSAllGatherVDispatcher.allocate_buffers(
+            per_rank_worst_case_token_count=64,
+            topk=2,
+            hidden_size=64,
+            tp_ep_group=ProcessGroupCollection.use_mpu_process_groups().tp_ep,
+            ep_invariant_combine=True,
+        )
+    yield request.param
+    clear_all_caches()
+    NVLSAllGatherVDispatcher._delete_buffers()
+    Utils.destroy_model_parallel()
+
+
+def _config(ep_size, impl, **kwargs):
+    options = dict(
+        num_layers=1,
+        hidden_size=64,
+        ffn_hidden_size=128,
+        num_attention_heads=4,
+        num_query_groups=2,
+        kv_channels=16,
+        num_moe_experts=4,
+        moe_ffn_hidden_size=64,
+        moe_router_topk=2,
+        moe_router_dtype="fp32",
+        moe_router_load_balancing_type="none",
+        moe_aux_loss_coeff=0.0,
+        moe_grouped_gemm=True,
+        moe_token_dispatcher_type="alltoall",
+        expert_model_parallel_size=ep_size,
+        expert_tensor_parallel_size=1,
+        activation_func=F.silu,
+        gated_linear_unit=True,
+        bias_activation_fusion=True,
+        normalization="RMSNorm",
+        add_bias_linear=False,
+        attention_dropout=0.0,
+        hidden_dropout=0.0,
+        bf16=True,
+        params_dtype=torch.bfloat16,
+        attention_backend=AttnBackend.flash,
+        flash_attention_version=4,
+        batch_invariant_mode=True,
+        batch_invariant_backend="te_native",
+        gradient_accumulation_fusion=False,
+        transformer_impl=impl,
+        inference_grouped_gemm_backend="torch",
+        inference_moe_token_dispatcher_type="nvls",
+        moe_ep_invariant_combine=ep_size > 1,
+    )
+    return TransformerConfig(**{**options, **kwargs})
+
+
+def _model(ep_size, impl, **kwargs):
+    config = _config(ep_size, impl, **kwargs)
+    return (
+        GPTModel(
+            config,
+            get_gpt_decoder_block_spec(config, use_transformer_engine=impl == "transformer_engine"),
+            vocab_size=128,
+            max_sequence_length=64,
+            position_embedding_type="rope",
+            pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+        )
+        .cuda()
+        .bfloat16()
+    )
+
+
+def _lora(model, peft=PEFT):
+    return apply_lora(model, peft, pg_collection=model.pg_collection, training=False)
+
+
+def test_adapters_reach_the_inference_model_and_give_the_training_bits(ep_size):
+    """The weight copy fills every adapter, and each projection adds it as training does.
+
+    Catches an adapter that the expert kernel or the fused norm and projection leaves out, one fed
+    with the input before the norm, and a copy that skips the adapters: no error shows any of them.
+    """
+    train = _lora(_model(ep_size, "transformer_engine"))
+    infer = _lora(_model(ep_size, "inference_optimized"))
+    with torch.no_grad():
+        for parameter in infer.parameters():
+            parameter.fill_(float("nan"))
+    swap_model_weights([train], [infer], refit_method="gloo")
+    copied = dict(infer.named_parameters())
+    adapters = [name for name, _ in train.named_parameters() if ".adapter." in name]
+    assert len(adapters) == 12  # A and B of q, k, v, proj, fc1 and fc2
+    for name, parameter in train.named_parameters():
+        assert torch.equal(copied[name], parameter), name
+
+    x = torch.randn(48, 1, 64, device="cuda", dtype=torch.bfloat16)
+    left, right = train.decoder.layers[0], infer.decoder.layers[0]
+    modules = {
+        "qkv": lambda layer: layer.self_attention.linear_qkv,
+        "proj": lambda layer: layer.self_attention.linear_proj,
+        "mlp": lambda layer: layer.mlp,
+    }
+    with torch.no_grad(), set_batch_invariant_mode(True, backend="te_native"):
+        for name, get in modules.items():
+            want = get(left)(x)[0]
+            with InferenceMode.active():
+                whole = get(right)(x)[0]
+                parts = torch.cat([get(right)(part)[0] for part in x.split(16)])
+            assert torch.equal(want, whole), name
+            assert torch.equal(want, parts), name
+
+        for module in infer.modules():
+            if hasattr(module, "disable_adapter_layers"):
+                module.disable_adapter_layers()
+        with InferenceMode.active():
+            for name, get in modules.items():
+                assert not torch.equal(get(left)(x)[0], get(right)(x)[0]), name
+
+
+@pytest.mark.parametrize(
+    "options, peft, message",
+    [
+        ({"inference_grouped_gemm_backend": "vllm"}, {}, "inference_grouped_gemm_backend='torch'"),
+        ({}, {"experts_shared_outer_loras": False}, "experts_shared_outer_loras=True"),
+    ],
+)
+def test_expert_kernels_without_an_adapter_input_are_refused(options, peft, message):
+    """Unrefused, the first would sample from the base experts and say nothing."""
+    Utils.initialize_model_parallel()
+    try:
+        config = _config(1, "inference_optimized", **options)
+        model = torch.nn.Module()
+        model.config = config
+        model.mlp = get_inference_optimized_moe_spec()(config=config)
+        settings = {"experts_shared_outer_separate_gate_up": False, **peft}
+        settings["target_modules"] = ["linear_fc1"]
+        groups = ProcessGroupCollection.use_mpu_process_groups()
+        with pytest.raises(NotImplementedError, match=message):
+            apply_lora(model, dataclasses.replace(PEFT, **settings), pg_collection=groups)
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("used", [0, 5, 700])
+def test_adapter_blocks_are_added_in_the_used_rows_only(used):
+    """Catches a wrong column offset or row stride, and work on the worst-case rows of the buffer.
+
+    The buffer holds far more rows than a decode step uses, so an add over all of them gives the
+    right output and a several times slower step.
+    """
+    out = torch.randn(1000, 48, device="cuda", dtype=torch.bfloat16)
+    blocks = [torch.randn(1000, width, device="cuda", dtype=torch.bfloat16) for width in (32, 16)]
+    want = out.clone()
+    want[:used] += torch.cat(blocks, dim=1)[:used]
+    add_used_rows_(out, blocks, torch.tensor([used], device="cuda", dtype=torch.int32))
+    assert torch.equal(out, want)

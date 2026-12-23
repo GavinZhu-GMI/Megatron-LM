@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import enum
 
-from .fused_moe import ActivationType, mcore_fused_moe
+from .fused_moe import ActivationType, GroupedAdapter, mcore_fused_moe
 from .vllm_fused_moe import vllm_fused_moe
 
 
