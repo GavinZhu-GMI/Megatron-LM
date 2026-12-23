@@ -401,6 +401,16 @@ _otel_trace_interval_step = 0
 _otel_exit_hooks_installed = False
 
 
+def _otel_get_tracer():
+    """The process's tracer, whether Megatron or the workload set up nemo-lens.
+
+    get_telemetry() is None when the workload did.
+    """
+    from nemo.lens import get_tracer
+
+    return get_tracer()
+
+
 def _otel_telemetry_active():
     """True only when telemetry is initialized AND actually exporting.
 
@@ -410,11 +420,13 @@ def _otel_telemetry_active():
     SIGTERM handler makes syscalls EINTR-restartable-through-Python and inserts us into
     the torchelastic/ft_launcher handler chain -- for a run that asked for none of it.
 
-    Returns False both when nemo-lens is absent (get_telemetry() is None) and when it is
-    present but disabled (the handle exists but is not exporting).
+    Returns False when nemo-lens is absent or disabled. Without a handle the workload may have
+    set up nemo-lens; Megatron then opens its job spans on the workload's tracer and must end them.
     """
     handle = get_telemetry()
-    return handle is not None and bool(getattr(handle, 'is_exporting', False))
+    if handle is None:
+        return _otel_sg_enabled('job')
+    return bool(getattr(handle, 'is_exporting', False))
 
 
 def _start_otel_job_spans(model_type, program_start):
@@ -455,7 +467,7 @@ def _start_otel_job_spans(model_type, program_start):
     from opentelemetry.context import Context as _OtelContext
 
     _otel_ctx_module = _otel_ctx
-    _otel_tracer = get_telemetry().tracer
+    _otel_tracer = _otel_get_tracer()
 
     launch_script_start = _STARTUP_TIMESTAMPS.get('launch_script_start')
     launch_script_presrun = _STARTUP_TIMESTAMPS.get('launch_script_presrun')
@@ -542,7 +554,7 @@ def _backdated_otel_span(name, start, end):
     """Record an already-elapsed phase as a closed span with explicit timestamps."""
     if not _otel_sg_enabled('job') or start is None or end is None:
         return
-    _otel_tracer = get_telemetry().tracer
+    _otel_tracer = _otel_get_tracer()
     _s = _otel_tracer.start_span(name, start_time=int(start * 1e9))
     _otel_mark_goodput(_s)
     _s.end(end_time=int(end * 1e9))
@@ -604,7 +616,7 @@ def _reroot_otel_interval():
     primary correlation key. Iterations/checkpoint/eval/sniff nest under the block
     because they use _otel_managed_span, which attaches to the current context."""
     global _otel_interval_span, _otel_interval_ctx_token
-    if get_telemetry() is None or not _otel_sg_enabled('job'):
+    if not _otel_sg_enabled('job'):
         return
     from opentelemetry import context as _octx
     from opentelemetry import trace as _otr
@@ -634,7 +646,7 @@ def _reroot_otel_interval():
         _otel_interval_span = None
         _otel_interval_ctx_token = None
     try:
-        sp = get_telemetry().tracer.start_span(
+        sp = _otel_get_tracer().start_span(
             'megatron.train', context=Context(), links=links
         )
         _otel_mark_goodput(sp)
@@ -1691,6 +1703,7 @@ def pretrain(
                         _otel_force_flush()      # graceful drain: flush only, keep provider alive
                     else:
                         _end_otel_job_spans()    # hard terminate: end + export the tree now
+                        _otel_force_flush()      # a workload's own provider was not shut down
                 except Exception:
                     pass
             # chain to whatever handler was already installed (ft/torchelastic drain, or default)
@@ -3275,7 +3288,7 @@ def train_step(
     if _otel_sg_enabled('forward_backward') or _otel_sg_enabled('optimizer'):
         from nemo.lens.helpers import safe_set_span_attributes as _otel_set_attrs
         from nemo.lens.helpers import span_cm
-        _otel_step_tracer = get_telemetry().tracer
+        _otel_step_tracer = _otel_get_tracer()
 
     rerun_state_machine = get_rerun_state_machine()
     packed_data_iterator = None
@@ -4355,7 +4368,7 @@ def save_checkpoint_and_time(
     if _otel_sg_enabled('checkpoint'):
         from opentelemetry import context as _octx
         from opentelemetry import trace as _otr
-        _exposed_save_span = get_telemetry().tracer.start_span('megatron.checkpoint.exposed_save')
+        _exposed_save_span = _otel_get_tracer().start_span('megatron.checkpoint.exposed_save')
         _otel_mark_goodput(_exposed_save_span)
         _exposed_save_span.set_attribute('megatron.iteration', iteration)
         _exposed_save_token = _octx.attach(_otr.set_span_in_context(_exposed_save_span))
@@ -5463,7 +5476,7 @@ def train(
         if _otel_sg_enabled('step'):
             from opentelemetry import context as _octx
             from opentelemetry import trace as _otr
-            _report_span = get_telemetry().tracer.start_span('megatron.train.iteration_report')
+            _report_span = _otel_get_tracer().start_span('megatron.train.iteration_report')
             _otel_mark_goodput(_report_span)
             _report_token = _octx.attach(_otr.set_span_in_context(_report_span))
         try:
