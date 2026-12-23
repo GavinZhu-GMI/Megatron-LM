@@ -89,17 +89,24 @@ class PackedPerExpertLinear(nn.Module):
         # axis is naturally distinct here (different experts on each EP rank).
         setattr(self.weight, "allreduce", False)
 
+    @staticmethod
+    def grouped_mm_offsets(
+        m_splits: list[int] | torch.Tensor, device: torch.device
+    ) -> torch.Tensor:
+        """Return the end offset of each expert's token group, as torch._grouped_mm takes them."""
+        if isinstance(m_splits, torch.Tensor):
+            m_splits_i32 = m_splits.to(device=device, dtype=torch.int32)
+        else:
+            m_splits_i32 = torch.tensor(m_splits, device=device, dtype=torch.int32)
+        return torch.cumsum(m_splits_i32, dim=0, dtype=torch.int32)
+
     def forward(
         self, x: torch.Tensor, m_splits: list[int] | torch.Tensor
     ) -> Tuple[torch.Tensor, None]:
         """Apply each expert's weight to its token group, returning no bias."""
         # torch._grouped_mm expects mat2 as [num_groups, K, N]; our weight is
         # [N_local, out, in] so transpose the last two dims.
-        if isinstance(m_splits, torch.Tensor):
-            m_splits_i32 = m_splits.to(device=x.device, dtype=torch.int32)
-        else:
-            m_splits_i32 = torch.tensor(m_splits, device=x.device, dtype=torch.int32)
-        offs = torch.cumsum(m_splits_i32, dim=0, dtype=torch.int32)
+        offs = self.grouped_mm_offsets(m_splits, x.device)
         out = torch._grouped_mm(x, self.weight.transpose(1, 2), offs=offs)
         return out, None
 
@@ -140,6 +147,20 @@ class SharedOuterGroupedExpertAdapter(nn.Module):
     3D weight and a grouped GEMM. Expert tensor parallelism must be one;
     the packed side does not shard its matrix dimensions.
 
+    With ``separate_gate_up=True`` the fc1 adapter is two adapters of rank
+    ``dim``, one for each half of the fused output ``[gate | up]``, each with
+    its own shared input projection:
+
+        delta_gate[e] = B_gate[e] @ A_gate      delta_up[e] = B_up[e] @ A_up
+
+    They are stored as one adapter of width ``2 * dim``: the shared side is
+    ``[A_gate; A_up]`` and each expert's side is block-diagonal,
+    ``[[B_gate[e], 0], [0, B_up[e]]]``. The forward reads only the diagonal
+    blocks, so the others start at zero, receive zero gradient and stay zero.
+    ``B @ A`` is then ``[delta_gate; delta_up]``, which a merge into the base
+    weight takes as it is. ``self.dim`` stays ``dim``: both the forward and
+    the merge scale by ``alpha / dim``.
+
     Differs from ``ParallelLinearAdapter`` in ``__init__`` and ``forward``;
     ``sharded_state_dict`` is specialized for the packed 3D per-expert side.
     """
@@ -164,6 +185,7 @@ class SharedOuterGroupedExpertAdapter(nn.Module):
         params_device: Optional[torch.device] = None,
         params_dtype: Optional[torch.dtype] = None,
         pg_collection: ProcessGroupCollection | None = None,
+        separate_gate_up: bool = False,
     ) -> None:
         """Initialize shared-outer LoRA weights with one shared and one per-expert side."""
 
@@ -204,6 +226,20 @@ class SharedOuterGroupedExpertAdapter(nn.Module):
         # :class:`GroupedExpertLinearAdapter`.
         self._is_fc1 = not input_is_parallel
 
+        self.separate_gate_up = separate_gate_up
+        fc1_width = dim
+        if separate_gate_up:
+            if not self._is_fc1:
+                raise ValueError("separate_gate_up applies to the fused gate/up fc1 only")
+            # The up half's matrices start dim and out_features / 2 elements into the stored
+            # ones, so the halves need the alignment PackedPerExpertLinear asks of the whole.
+            if dim % 8 or out_features % 16:
+                raise ValueError(
+                    "separate_gate_up requires a LoRA rank and a gate/up half that are multiples "
+                    f"of 8, got rank {dim} and fused output {out_features}"
+                )
+            fc1_width = 2 * dim
+
         # Full per-matrix fans: the shared side is a TP-sharded Megatron linear
         # (initialized per shard) and the per-expert side is initialized one
         # expert matrix at a time, so both resolve to the same fixed scale.
@@ -217,7 +253,7 @@ class SharedOuterGroupedExpertAdapter(nn.Module):
             # Shared A (hidden → rank); per-expert B (rank → 2*intermediate).
             self.linear_in = ColumnParallelLinear(
                 in_features,
-                dim,
+                fc1_width,
                 config=model_parallel_config,
                 bias=False,
                 gather_output=True,
@@ -227,13 +263,19 @@ class SharedOuterGroupedExpertAdapter(nn.Module):
             )
             self.linear_out = PackedPerExpertLinear(
                 num_local_experts,
-                dim,
+                fc1_width,
                 out_features,
                 init_method=row_init,
                 device=params_device,
                 dtype=params_dtype or model_parallel_config.params_dtype,
                 pg_collection=self.pg_collection,
             )
+            if separate_gate_up:
+                # The forward never reads these blocks, but a merge does.
+                half = out_features // 2
+                with torch.no_grad():
+                    self.linear_out.weight[:, :half, dim:].zero_()
+                    self.linear_out.weight[:, half:, :dim].zero_()
         else:
             # Per-expert A (intermediate → rank); shared B (rank → hidden).
             self.linear_in = PackedPerExpertLinear(
@@ -284,7 +326,19 @@ class SharedOuterGroupedExpertAdapter(nn.Module):
             x, _ = self.linear_in(x)
             x = self.activation(x)
             x = x * scale
-            x, _ = self.linear_out(x, m_splits)
+            if self.separate_gate_up:
+                weight = self.linear_out.weight
+                half = weight.shape[1] // 2
+                offs = PackedPerExpertLinear.grouped_mm_offsets(m_splits, x.device)
+                gate = torch._grouped_mm(
+                    x[..., : self.dim], weight[:, :half, : self.dim].transpose(1, 2), offs=offs
+                )
+                up = torch._grouped_mm(
+                    x[..., self.dim :], weight[:, half:, self.dim :].transpose(1, 2), offs=offs
+                )
+                x = torch.cat([gate, up], dim=-1)
+            else:
+                x, _ = self.linear_out(x, m_splits)
         else:
             # Per-expert A → activation → shared B.
             x, _ = self.linear_in(x, m_splits)
