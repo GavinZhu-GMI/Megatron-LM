@@ -66,6 +66,10 @@ class LoRAConfig:
     layer, not across layers. Per-expert means each expert has its own matrix.
     """
 
+    experts_shared_outer_separate_gate_up: bool = False
+    """With experts_shared_outer_loras, adapt gate and up separately: each has its own shared A of
+    rank dim. False uses one A of rank dim for both."""
+
     normalize_moe_lora: bool = False
     """Divide expert rank by router top-k, retaining the full rank elsewhere."""
 
@@ -85,6 +89,10 @@ class LoRAConfig:
             raise ValueError("LoRA dropout must be in [0, 1)")
         if self.dropout_position not in ("pre", "post"):
             raise ValueError("LoRA dropout_position must be pre or post")
+        if self.experts_shared_outer_separate_gate_up and not self.experts_shared_outer_loras:
+            raise ValueError(
+                "experts_shared_outer_separate_gate_up requires experts_shared_outer_loras=True"
+            )
         methods = {"xavier", "normal", "kaiming", "zero"}
         if self.lora_A_init_method not in methods or self.lora_B_init_method not in methods:
             raise ValueError(f"LoRA initialization must be one of {sorted(methods)}")

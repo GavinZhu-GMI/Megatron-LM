@@ -163,6 +163,8 @@ def _select_hf_base_param_name(
 class MegatronPeftBridge:
     """Mixin providing adapter-aware utilities for Megatron model bridges."""
 
+    _separate_gate_up_on_any_stage = False
+
     def _adapter_target_modules(self, adapter_weight_names: Iterable[str]) -> list[str]:
         """Return the exact HF module paths represented in the exported adapter."""
         return infer_target_modules_from_adapter_weights(adapter_weight_names)
@@ -625,10 +627,18 @@ class MegatronPeftBridge:
                     )
                 )
 
-        gathered_global_param_objects = [None] * pp_group.size()
-        torch.distributed.all_gather_object(
-            gathered_global_param_objects, global_param_objects, group=pp_group
+        separate_gate_up = any(
+            getattr(module, "separate_gate_up", False)
+            for model in megatron_model
+            for module in model.modules()
         )
+        gathered = [None] * pp_group.size()
+        torch.distributed.all_gather_object(
+            gathered, (global_param_objects, separate_gate_up), group=pp_group
+        )
+        gathered_global_param_objects = [objects for objects, _ in gathered]
+        # The same on every stage, so that a stage without experts refuses with the others.
+        self._separate_gate_up_on_any_stage = any(separate for _, separate in gathered)
 
         # flatten the list, sort it and remove duplicates
         # the order matters here, casually re-order will cause a hang.
@@ -949,6 +959,12 @@ class MegatronPeftBridge:
         adapter_tasks_by_base = self.build_adapter_conversion_tasks(
             megatron_model, exclude_adapter_base_prefixes=exclude_adapter_base_prefixes
         )
+        if self._separate_gate_up_on_any_stage:
+            # Consumers scale by alpha / stored rank, and this layout stores gate/up at 2 * dim.
+            raise NotImplementedError(
+                "HF adapter export does not support experts_shared_outer_separate_gate_up; "
+                "export merged weights with save_hf_pretrained"
+            )
         adapter_tasks = list(itertools.chain.from_iterable(adapter_tasks_by_base.values()))
         if not adapter_tasks:
             return

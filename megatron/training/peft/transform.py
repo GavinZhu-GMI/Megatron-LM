@@ -152,6 +152,16 @@ def _wrap(module, path, components, config, pg_collection):
             params_device=param.device,
             params_dtype=config.lora_dtype or param.dtype,
         )
+        if (
+            shared_outer
+            and config.experts_shared_outer_separate_gate_up
+            and not attrs.input_is_parallel
+        ):
+            if not module.config.gated_linear_unit:
+                raise ValueError(
+                    "experts_shared_outer_separate_gate_up requires gated_linear_unit=True"
+                )
+            kwargs["separate_gate_up"] = True
     else:
         kwargs.update(
             is_expert=expert,
