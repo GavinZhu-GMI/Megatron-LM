@@ -98,6 +98,9 @@ class ParallelLinearAdapter(nn.Module):
             re-gather it in backward using MCore's sequence-parallel linear path (default: False).
     """
 
+    # megatron.core.inference.lora_slots.LoRASlots of an inference model that serves several LoRAs.
+    lora_slots = None
+
     def __init__(
         self,
         in_features: int,
@@ -429,6 +432,9 @@ class ParallelLinearAdapter(nn.Module):
             Adapted output tensor with scaling applied.
         """
         del args, kwargs
+
+        if self.lora_slots is not None:
+            return self.lora_slots.dense(self, x)
 
         if self.dropout_position == "pre":
             x = self.dropout(x)

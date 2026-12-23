@@ -124,6 +124,7 @@ from megatron.core.inference.moe.flashinfer_nvfp4 import (
     prepare_routed_nvfp4_weights,
     require_flashinfer_routed_nvfp4,
 )
+from megatron.core.inference.moe.slot_rows import split_routing
 
 logger = logging.getLogger(__name__)
 
@@ -1461,6 +1462,9 @@ class InferenceGroupedMLP(TEGroupedMLP):
 
     _EXPERT_WEIGHT_GROUPS = (("linear_fc1", "_fc1_weight"), ("linear_fc2", "_fc2_weight"))
 
+    # LoRASlots of a model that serves several LoRAs: routing maps then carry each token's slot.
+    lora_slots = None
+
     def __init__(
         self,
         num_local_experts: int,
@@ -1946,6 +1950,12 @@ class InferenceGroupedMLP(TEGroupedMLP):
     def _mcore_fused_moe_forward(self, hidden_states, probs, routing_map):
         """MCore grouped GEMM for Torch and the vLLM-selected MXFP8 fallback."""
         local_expert_start = self.ep_group.rank() * self.num_local_experts
+        adapter_keys = None
+        if self.lora_slots is not None:
+            routing_map, keys = split_routing(
+                routing_map, self.config.num_moe_experts, local_expert_start, self.num_local_experts
+            )
+            adapter_keys = (keys, self.lora_slots.num_slots * self.num_local_experts)
         output = mcore_fused_moe(
             hidden_states,
             probs,
@@ -1962,6 +1972,7 @@ class InferenceGroupedMLP(TEGroupedMLP):
             batch_invariant_kwargs=self._batch_invariant_kwargs(),
             fc1_adapter=self._grouped_adapter("linear_fc1"),
             fc2_adapter=self._grouped_adapter("linear_fc2"),
+            adapter_keys=adapter_keys,
         )
         return output, None
 

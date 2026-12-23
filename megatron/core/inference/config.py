@@ -14,6 +14,7 @@ from megatron.core.transformer.module import MegatronModule
 from megatron.core.utils import get_attr_wrapped_model
 
 if TYPE_CHECKING:
+    from megatron.core.inference.lora_slots import LoRASlots
     from megatron.core.inference.shards_spec import InferenceShardSpec
 
 
@@ -910,6 +911,10 @@ class InferenceConfig:
     A list of the per-request metadata types to track. Each entry is a tuple
     consisting of the string label and the target dtype.
     """
+
+    lora_slots: Optional["LoRASlots"] = None
+    """The LoRAs of a model that serves several at once; a request names one in
+    `SamplingParams.lora_slot`. Without it every request takes the model's own adapters, if any."""
 
     coordinator_host: str = "127.0.0.1"
     """Address that the coordinator and engine ZMQ sockets bind to: the inference coordinator and
