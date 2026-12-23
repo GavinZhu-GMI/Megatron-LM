@@ -68,9 +68,20 @@ class Qwen3Bridge(MegatronModelBridge):
         """Convert a Hugging Face Qwen3 config to builder config kwargs.
 
         Raises:
-            ValueError: If the checkpoint uses a RoPE type, or a YaRN attention factor, that
+            ValueError: If the checkpoint uses sliding-window attention, or a RoPE type, or a YaRN attention factor, that
                 Megatron Core cannot apply.
         """
+        # Qwen2 and Qwen3 slide the layers that layer_types names; Qwen3 MoE has only the flag.
+        layer_types = getattr(hf_config, "layer_types", None)
+        if (
+            "sliding_attention" in layer_types
+            if layer_types is not None
+            else getattr(hf_config, "use_sliding_window", False)
+        ):
+            raise ValueError(
+                "Unsupported sliding-window attention (use_sliding_window). The Megatron model attends to the whole "
+                "prefix in every layer, so converting this checkpoint would change its outputs."
+            )
         rope_scaling = getattr(hf_config, "rope_scaling", None) or {}
         rope_type = rope_scaling.get("type") or rope_scaling.get("rope_type")
         if rope_type not in self._SUPPORTED_ROPE_TYPES:
