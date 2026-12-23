@@ -329,6 +329,8 @@ class ForwardWitness:
                 if record is not None:
                     if kind == "attention":
                         record[kind].append((name, kwargs.get("num_splits")))
+                        if kwargs.get("learnable_sink") is not None:  # FA4 applies it itself
+                            record["sinks"].append((name, tuple(kwargs["learnable_sink"].shape)))
                         if self.model_config.multi_latent_attention:
                             assert (kwargs["q"] if "q" in kwargs else args[0]).shape[-1] == 192
                     elif kind == "mla":
