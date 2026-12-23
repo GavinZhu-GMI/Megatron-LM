@@ -90,6 +90,7 @@ def initialize_megatron(
     *,
     training: bool = False,
     build_tokenizer: bool = True,
+    setup_telemetry: bool = True,
 ):
     """Set global variables, initialize distributed, and
     set autoresume and random seeds.
@@ -101,6 +102,9 @@ def initialize_megatron(
     `training` enables training rerun, checkpoint workers, autoresume and dataset
     compilation in addition to the shared distributed execution and RNG setup.
     `build_tokenizer` is False for workloads that provide their own tokenization.
+    `setup_telemetry` is False for workloads that set up nemo-lens themselves. Its state is
+    process-wide: a second setup fails, or disables every span group when Megatron's own
+    telemetry is off. Megatron's spans then follow the workload's span-group spec.
     Returns the initialized ProcessGroupCollection, or a callback returning it for lazy
     initialization. Returns None when model-parallel setup is skipped or unavailable.
     """
@@ -138,7 +142,12 @@ def initialize_megatron(
         )
 
     # Runtime services consume the validated config, before distributed/RNG setup.
-    initialize_runtime_services(args, build_tokenizer=build_tokenizer, training=training)
+    initialize_runtime_services(
+        args,
+        build_tokenizer=build_tokenizer,
+        training=training,
+        setup_telemetry=setup_telemetry,
+    )
 
     # set logging level
     setup_logging()
