@@ -2,67 +2,28 @@
 
 """Span group definitions for Megatron-LM telemetry.
 
-Tries to import the real ``SpanGroup`` from ``nemo.lens``.  When nemo-lens
-is not installed, a minimal stub is provided so that ``MegatronSpanGroup``
-constants are always available.
+Importing this module registers the groups in nemo-lens's ``SpanRegistry``, where a span-group
+spec such as ``per_step,microbatch`` finds them. Without nemo-lens the constants are still here.
 """
 
 from typing import ClassVar, Final
 
-try:
-    from nemo.lens.groups import SpanGroup
-except ImportError:
 
-    class SpanGroup:
-        """Minimal stub when nemo-lens is not installed."""
+class SpanGroup:
+    """Groups that other libraries in a job also emit, by the same names."""
 
-        JOB = "job"
-        CHECKPOINT = "checkpoint"
-        EVALUATE = "evaluate"
-        MODEL_INIT = "model_init"
-        LOAD_CHECKPOINT = "load_checkpoint"
-        STEP = "step"
-        FORWARD_BACKWARD = "forward_backward"
-        OPTIMIZER = "optimizer"
+    JOB = "job"
+    CHECKPOINT = "checkpoint"
+    EVALUATE = "evaluate"
+    MODEL_INIT = "model_init"
+    LOAD_CHECKPOINT = "load_checkpoint"
+    STEP = "step"
+    FORWARD_BACKWARD = "forward_backward"
+    OPTIMIZER = "optimizer"
 
-        ALL_GROUPS: Final[frozenset] = frozenset(
-            [
-                JOB,
-                CHECKPOINT,
-                EVALUATE,
-                MODEL_INIT,
-                LOAD_CHECKPOINT,
-                STEP,
-                FORWARD_BACKWARD,
-                OPTIMIZER,
-            ]
-        )
-
-        _PRESETS: ClassVar[dict] = {
-            "default": frozenset([JOB, CHECKPOINT, EVALUATE]),
-            "per_step": frozenset(
-                [
-                    JOB,
-                    CHECKPOINT,
-                    EVALUATE,
-                    MODEL_INIT,
-                    LOAD_CHECKPOINT,
-                    STEP,
-                    FORWARD_BACKWARD,
-                    OPTIMIZER,
-                ]
-            ),
-            "profiling": ALL_GROUPS,
-            "all": ALL_GROUPS,
-        }
-
-        @classmethod
-        def resolve(cls, spec: str) -> frozenset:
-            """Always raises; resolving a span-group spec needs nemo-lens."""
-            raise RuntimeError(
-                "SpanGroup.resolve() requires nemo-lens to be installed. "
-                "Install it with: pip install nemo-lens"
-            )
+    ALL_GROUPS: Final[frozenset] = frozenset(
+        [JOB, CHECKPOINT, EVALUATE, MODEL_INIT, LOAD_CHECKPOINT, STEP, FORWARD_BACKWARD, OPTIMIZER]
+    )
 
 
 class MegatronSpanGroup(SpanGroup):
@@ -151,3 +112,20 @@ class MegatronSpanGroup(SpanGroup):
         "profiling": ALL_GROUPS,
         "all": ALL_GROUPS,
     }
+
+
+try:
+    from nemo.lens import SpanRegistry
+except ImportError:
+    REGISTERED = False  # no nemo-lens, or one too old: refused only when telemetry is enabled
+else:
+    REGISTERED = True
+    SpanRegistry.register(
+        "megatron",
+        groups=MegatronSpanGroup.ALL_GROUPS,
+        # nemo-lens reserves "all" for every registered group.
+        presets={k: v for k, v in MegatronSpanGroup._PRESETS.items() if k != "all"},
+        # The names of SpanGroup are shared with other libraries on purpose; without this
+        # nemo-lens warns about each one that is already registered.
+        allow_override=True,
+    )

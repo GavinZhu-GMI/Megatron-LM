@@ -25,7 +25,7 @@ This page covers Megatron's extensions and the complete span hierarchy.
 
 ## `MegatronSpanGroup`
 
-Defined in `megatron/core/telemetry/span_groups.py`. Extends lens's base `SpanGroup` with Megatron-specific groups:
+Defined in `megatron/core/telemetry/span_groups.py`. Importing it registers the groups in lens's `SpanRegistry`. It extends the shared group names with Megatron-specific groups:
 
 | Group | Spans emitted | Typical frequency |
 |---|---|---|

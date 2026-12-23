@@ -20,6 +20,7 @@ from megatron.core.num_microbatches_calculator import (
     init_num_microbatches_calculator,
     unset_num_microbatches_calculator,
 )
+from megatron.core.telemetry import span_groups  # importing it registers Megatron's span groups
 from megatron.training.datasets.utils import get_training_data_sequence_length
 from megatron.training.dist_signal_handler import DistributedSignalHandler
 from megatron.training.state import TrainState
@@ -192,7 +193,11 @@ def set_global_variables(args, cfg_container, build_tokenizer=True):
 
 
 def initialize_runtime_services(
-    args: Namespace | None = None, *, build_tokenizer: bool = True, training: bool = False
+    args: Namespace | None = None,
+    *,
+    build_tokenizer: bool = True,
+    training: bool = False,
+    setup_telemetry: bool = True,
 ) -> None:
     """Build services from finalized config; normally called by initialize_megatron."""
     from megatron.training.argument_utils import resolve_tokenizer_vocab_size
@@ -206,7 +211,8 @@ def initialize_runtime_services(
         resolve_tokenizer_vocab_size(cfg)
     _bind_dataset_tokenizer(cfg)
     _set_wandb_writer(args)
-    _set_telemetry(args, include_training=training)
+    if setup_telemetry:
+        _set_telemetry(args, include_training=training)
 
     if getattr(args, 'enable_experimental', False):
         set_experimental_flag(True)
@@ -683,6 +689,27 @@ def build_telemetry_resource_attrs(args, *, include_training: bool = True):
     return resource_attrs
 
 
+def _exports_telemetry(rank: int, world_size: int) -> bool:
+    """Whether this rank exports. nemo-lens exports on every rank that enables it."""
+
+    def setting(name: str, default: str) -> str:
+        # NemoLensConfig.from_env's rule: the NEMO_LENS name is the fallback, blank means unset.
+        for prefix in ('MEGATRON_OTEL', 'NEMO_LENS'):
+            if value := os.environ.get(f'{prefix}_{name}', '').strip():
+                return value
+        return default
+
+    strategy = setting('RANK_STRATEGY', 'single_rank')
+    if strategy == 'all_ranks':
+        return True
+    if strategy != 'single_rank':
+        raise ValueError(
+            f"MEGATRON_OTEL_RANK_STRATEGY must be 'single_rank' or 'all_ranks', got {strategy!r}"
+        )
+    export_rank = int(setting('EXPORT_RANK', '-1'))
+    return rank == (world_size - 1 if export_rank == -1 else export_rank)
+
+
 def _set_telemetry(args, *, include_training: bool = True):
     """Initialise OTel telemetry handle following the wandb/tensorboard pattern."""
     cfg = get_run_config()
@@ -694,12 +721,8 @@ def _set_telemetry(args, *, include_training: bool = True):
         # crash set_global_variables/startup. Every other telemetry site already degrades this way.
         _GLOBAL_TELEMETRY_HANDLE = None
         return
-    from megatron.core.telemetry.span_groups import MegatronSpanGroup
 
-    config = NemoLensConfig.from_env(
-        prefix='MEGATRON_OTEL', fallback_prefix='NEMO_LENS',
-        span_group_cls=MegatronSpanGroup,
-    )
+    config = NemoLensConfig.from_env(prefix='MEGATRON_OTEL', fallback_prefix='NEMO_LENS')
     if not os.environ.get('OTEL_SERVICE_NAME', '').strip():
         config.service_name = 'megatron-lm'
     if cfg.logger.otel_enabled:
@@ -708,6 +731,20 @@ def _set_telemetry(args, *, include_training: bool = True):
         config.service_name = cfg.logger.otel_service_name
     if cfg.logger.otel_span_groups:
         config.span_groups = cfg.logger.otel_span_groups
+
+    if not span_groups.REGISTERED:
+        if config.enabled:
+            raise RuntimeError(
+                "Telemetry is enabled, but the installed nemo-lens has no SpanRegistry. "
+                "Install the nemo-lens revision that pyproject.toml pins."
+            )
+        _GLOBAL_TELEMETRY_HANDLE = None
+        return
+    # An older nemo-lens lacks these names too, so they come after the check.
+    from nemo.lens.semconv import NV_DL_RANK, NV_DL_WORLD_SIZE
+
+    if config.enabled:
+        config.enabled = _exports_telemetry(safe_get_rank(), safe_get_world_size())
 
     # Only pay for the resource-attribute build on the enabled path. It is not free:
     # _detect_gpu_identity() does an nvmlInit()/nvmlShutdown() round trip, and a run with
@@ -719,8 +756,10 @@ def _set_telemetry(args, *, include_training: bool = True):
     )
 
     _GLOBAL_TELEMETRY_HANDLE = setup_telemetry(
-        config, rank=safe_get_rank(), world_size=safe_get_world_size(),
-        resource_attributes=resource_attrs,
+        config,
+        resource_attributes={
+            NV_DL_RANK: safe_get_rank(), NV_DL_WORLD_SIZE: safe_get_world_size(), **resource_attrs
+        },
     )
 
     # Bridge Python logging to OTel so logs get exported with trace correlation.

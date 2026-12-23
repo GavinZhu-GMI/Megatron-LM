@@ -2,8 +2,7 @@
 
 """Unit tests for ``megatron.core.telemetry.span_groups``.
 
-These run whether or not ``nemo-lens`` is installed. Assertions that depend on
-which ``SpanGroup`` base class was picked up are gated on ``HAVE_NEMO_LENS``.
+These run whether or not ``nemo-lens`` is installed; only its registry needs it.
 """
 
 import pytest
@@ -11,7 +10,7 @@ import pytest
 from megatron.core.telemetry.span_groups import MegatronSpanGroup, SpanGroup
 
 try:
-    import nemo.lens  # noqa: F401
+    from nemo.lens import SpanRegistry
 
     HAVE_NEMO_LENS = True
 except ImportError:
@@ -130,28 +129,20 @@ class TestPresets:
         assert group not in MegatronSpanGroup._PRESETS["per_step"]
         assert group in MegatronSpanGroup._PRESETS["all"]
 
-    def test_presets_do_not_shadow_the_base_class(self):
-        """Subclassing must not leave MegatronSpanGroup resolving base presets."""
-        assert MegatronSpanGroup._PRESETS is not SpanGroup._PRESETS
+
+@pytest.mark.skipif(not HAVE_NEMO_LENS, reason="requires nemo-lens")
+def test_nemo_lens_resolves_the_registered_presets():
+    # Presets union over the libraries in the process, so another one may add groups.
+    for preset in ("default", "per_step", "profiling"):
+        enabled, unknown = SpanRegistry.resolve(preset)
+        assert MegatronSpanGroup._PRESETS[preset] <= enabled
+        assert not unknown
 
 
-class TestResolve:
-    @pytest.mark.skipif(HAVE_NEMO_LENS, reason="stub SpanGroup is only used without nemo-lens")
-    def test_resolve_without_nemo_lens_raises(self):
-        with pytest.raises(RuntimeError, match="nemo-lens"):
-            MegatronSpanGroup.resolve("default")
+class TestSharedGroups:
+    """Other libraries register these names too, so a rename splits a shared group."""
 
-    @pytest.mark.skipif(not HAVE_NEMO_LENS, reason="requires nemo-lens")
-    def test_resolve_with_nemo_lens_returns_the_preset(self):
-        assert MegatronSpanGroup.resolve("default") == MegatronSpanGroup._PRESETS["default"]
-        assert MegatronSpanGroup.resolve("all") == MegatronSpanGroup.ALL_GROUPS
-
-
-@pytest.mark.skipif(HAVE_NEMO_LENS, reason="stub SpanGroup is only used without nemo-lens")
-class TestStubFallback:
-    """Without nemo-lens the local stub must still expose the shared groups."""
-
-    def test_stub_defines_the_shared_groups(self):
+    def test_defines_the_shared_groups(self):
         assert SpanGroup.ALL_GROUPS == frozenset(
             [
                 "job",
