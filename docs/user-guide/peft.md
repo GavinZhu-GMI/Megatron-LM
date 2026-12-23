@@ -141,6 +141,11 @@ layers and requires expert tensor parallelism of one. Its per-expert grouped
 GEMM requires PyTorch's `torch._grouped_mm`, FP16/BF16 adapters, and projection
 dimensions (including the effective LoRA rank) divisible by eight.
 
+Add `experts_shared_outer_separate_gate_up=True` to adapt gate and up separately:
+each has its own shared A of rank `dim`, as LoRA on separate gate and up projections
+would. It requires a gated MLP. Merged export supports this layout; HF adapter export
+(`save_hf_adapter`, `export_adapter_ckpt`) does not.
+
 Set `normalize_moe_lora=True` to use rank `dim // moe_router_topk` for expert
 layers while retaining the full rank for non-expert layers. In this mode,
 `dim` must be divisible by `moe_router_topk`.

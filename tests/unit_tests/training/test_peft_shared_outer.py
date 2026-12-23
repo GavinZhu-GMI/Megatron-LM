@@ -6,6 +6,7 @@ import math
 
 import pytest
 import torch
+from torch import nn
 from torch.nn import functional as F
 
 from megatron.core import dist_checkpointing
@@ -19,6 +20,8 @@ from megatron.core.transformer.peft.adapters import ParallelLinearAdapter
 from megatron.core.transformer.peft.shared_outer import SharedOuterGroupedExpertAdapter
 from megatron.core.transformer.peft.utils import enable_expert_parallel_grad_sync_in_finalize
 from megatron.core.transformer.transformer_config import TransformerConfig
+from megatron.training.peft.config import LoRAConfig
+from megatron.training.peft.transform import apply_lora
 from megatron.training.utils.common_utils import calc_params_l2_norm
 from tests.unit_tests.test_utilities import Utils
 
@@ -249,3 +252,183 @@ def test_shared_outer_gradients_and_checkpoint(
         torch.testing.assert_close(adapter(x, splits), expected_after_step, rtol=0, atol=0)
     finally:
         Utils.destroy_model_parallel()
+
+
+def test_separate_gate_up_trains_saves_and_merges_as_two_adapters(tmp_path_dist_ckpt, request):
+    """Gate and up each follow their own A, and the merged weights carry exactly those two deltas."""
+    from transformers import DeepseekV3Config, GptOssConfig
+
+    from megatron.bridge.conversion.auto_bridge import AutoBridge
+    from megatron.core.extensions.transformer_engine import (
+        TEColumnParallelGroupedLinear,
+        TERowParallelGroupedLinear,
+    )
+
+    if Utils.world_size < 2:
+        pytest.skip("Requires two expert-parallel ranks")
+    Utils.initialize_model_parallel(expert_model_parallel_size=2, expert_tensor_parallel_size=1)
+    request.addfinalizer(Utils.destroy_model_parallel)
+    model_parallel_cuda_manual_seed(123)
+    groups = ProcessGroupCollection.use_mpu_process_groups()
+    rank, half, scale = 8, 24, 2  # half is the intermediate size: the width of gate, and of up
+    model = nn.Module()
+    model.config = TransformerConfig(
+        num_layers=1,
+        hidden_size=16,
+        num_attention_heads=2,
+        num_moe_experts=4,
+        expert_model_parallel_size=2,
+        expert_tensor_parallel_size=1,
+        gated_linear_unit=True,
+    )
+    model.pg_collection = groups
+    model.decoder = nn.Module()
+    layer = nn.Module()
+    model.decoder.layers = nn.ModuleList([layer])
+    layer.mlp = nn.Module()
+    experts = layer.mlp.experts = nn.Module()
+    kwargs = dict(
+        config=model.config,
+        init_method=model.config.init_method,
+        bias=False,
+        skip_bias_add=True,
+        is_expert=True,
+        pg_collection=groups,
+    )
+    experts.linear_fc1 = TEColumnParallelGroupedLinear(2, 16, 2 * half, **kwargs)
+    experts.linear_fc2 = TERowParallelGroupedLinear(2, half, 16, **kwargs)
+    peft = LoRAConfig(
+        dim=rank,
+        alpha=scale * rank,
+        lora_dtype=torch.bfloat16,
+        lora_B_init_method="normal",
+        target_modules=["linear_fc1", "linear_fc2"],
+        experts_shared_outer_loras=True,
+        experts_shared_outer_separate_gate_up=True,
+    )
+    apply_lora(model, peft, pg_collection=groups)
+    model.cuda()
+    adapter = experts.linear_fc1.adapter
+    assert experts.linear_fc2.adapter.linear_out.weight.shape == (16, rank)
+    a, b = adapter.linear_in.weight, adapter.linear_out.weight
+    assert (a.shape, b.shape) == ((2 * rank, 16), (2, 2 * half, 2 * rank))
+
+    def assert_unread_blocks_are_zero(tensor):
+        assert not tensor[:, :half, rank:].any() and not tensor[:, half:, :rank].any()
+        assert tensor[:, :half, :rank].any() and tensor[:, half:, rank:].any()
+
+    assert_unread_blocks_are_zero(b)
+
+    splits = [5, 11]
+    x = torch.randn(16, 16, device="cuda", dtype=torch.bfloat16)
+    ref_a = [a.detach()[:rank].clone().requires_grad_(), a.detach()[rank:].clone().requires_grad_()]
+    ref_b = [
+        b.detach()[:, :half, :rank].clone().requires_grad_(),
+        b.detach()[:, half:, rank:].clone().requires_grad_(),
+    ]
+    expected = torch.cat(
+        [
+            torch.cat(
+                [F.linear(F.linear(chunk, ref_a[i]) * scale, ref_b[i][e]) for i in range(2)], dim=-1
+            )
+            for e, chunk in enumerate(x.split(splits))
+        ]
+    )
+    actual = adapter(x, splits)
+    torch.testing.assert_close(actual, expected, atol=0.02, rtol=0.02)
+    grad = torch.randn_like(actual)
+    actual.backward(grad)
+    expected.backward(grad)
+    assert_unread_blocks_are_zero(b.grad)
+    for actual_grad, expected_grad in (
+        (a.grad[:rank], ref_a[0].grad),
+        (a.grad[rank:], ref_a[1].grad),
+        (b.grad[:, :half, :rank], ref_b[0].grad),
+        (b.grad[:, half:, rank:], ref_b[1].grad),
+    ):
+        torch.testing.assert_close(actual_grad, expected_grad, atol=0.125, rtol=0.04)
+    # A is shared across the expert ranks: they step with one gradient, as in training.
+    torch.distributed.all_reduce(a.grad, group=groups.ep)
+    torch.optim.AdamW(adapter.parameters(), lr=0.01, weight_decay=0.1).step()
+    assert_unread_blocks_are_zero(b)
+
+    saved = {name: p.detach().clone() for name, p in adapter.named_parameters()}
+    dist_checkpointing.save(adapter.sharded_state_dict(), str(tmp_path_dist_ckpt))
+    with torch.no_grad():
+        for parameter in adapter.parameters():
+            parameter.zero_()
+    loaded = dist_checkpointing.load(adapter.sharded_state_dict(), str(tmp_path_dist_ckpt))
+    with torch.no_grad():
+        for name, parameter in adapter.named_parameters():
+            torch.testing.assert_close(loaded[name], saved[name], rtol=0, atol=0)
+            parameter.copy_(loaded[name])
+
+    all_b = [torch.empty_like(b) for _ in range(2)]
+    torch.distributed.all_gather(all_b, b.detach().contiguous(), group=groups.ep)
+    all_b, a = torch.cat(all_b).float().cpu(), a.detach().float().cpu()
+    delta = {
+        "gate_proj": scale * all_b[:, :half, :rank] @ a[:rank],
+        "up_proj": scale * all_b[:, half:, rank:] @ a[rank:],
+    }
+    numbered = AutoBridge.from_hf_config(
+        DeepseekV3Config(
+            architectures=["DeepseekV3ForCausalLM"],
+            num_hidden_layers=1,
+            num_nextn_predict_layers=0,
+            n_routed_experts=4,
+            first_k_dense_replace=0,
+        )
+    )
+    base = dict(numbered.export_hf_weights([model], cpu=True, merge_adapter_weights=False))
+    merged = dict(numbered.export_hf_weights([model], cpu=True, merge_adapter_weights=True))
+    for projection, deltas in delta.items():
+        for expert in range(4):
+            name = f"model.layers.0.mlp.experts.{expert}.{projection}"
+            torch.testing.assert_close(
+                merged[f"{name}.weight"].float(),
+                base[f"{name}.base_layer.weight"].float() + deltas[expert],
+            )
+    # GPT-OSS keeps the experts of a layer in one HF parameter [E, hidden, 2 * half], where the
+    # gate and up columns alternate.
+    packed = AutoBridge.from_hf_config(GptOssConfig(architectures=["GptOssForCausalLM"]))
+    base = dict(packed.export_hf_weights([model], cpu=True, merge_adapter_weights=False))
+    merged = dict(packed.export_hf_weights([model], cpu=True, merge_adapter_weights=True))
+    (name,) = [name for name in merged if name.endswith("gate_up_proj")]
+    alternating = torch.stack([delta["gate_proj"], delta["up_proj"]], dim=2).flatten(1, 2)
+    torch.testing.assert_close(
+        merged[name].float(), base[name].float() + alternating.transpose(1, 2)
+    )
+    with pytest.raises(NotImplementedError, match="separate_gate_up"):
+        packed.save_hf_adapter([model], tmp_path_dist_ckpt / "hf", peft_config=peft)
+    # The stream alone too: a serving engine takes the adapter from it.
+    with pytest.raises(NotImplementedError, match="separate_gate_up"):
+        list(packed.export_adapter_weights([model]))
+
+
+@pytest.mark.parametrize(
+    "rank, input_is_parallel, message", [(4, False, "multiples of 8"), (8, True, "fc1 only")]
+)
+def test_separate_gate_up_refuses_unaligned_halves_and_fc2(rank, input_is_parallel, message):
+    """Rank 4 gives an aligned stored width of 8, so only this check sees the unaligned halves."""
+    Utils.initialize_model_parallel()
+    try:
+        with pytest.raises(ValueError, match=message):
+            SharedOuterGroupedExpertAdapter(
+                16,
+                32,
+                rank,
+                num_local_experts=2,
+                base_linear_name="mlp.experts.linear_fc",
+                input_is_parallel=input_is_parallel,
+                params_dtype=torch.bfloat16,
+                pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+                separate_gate_up=True,
+            )
+    finally:
+        Utils.destroy_model_parallel()
+
+
+def test_separate_gate_up_needs_shared_outer_adapters():
+    """Without shared-outer adapters the setting has no effect, so it must not pass silently."""
+    with pytest.raises(ValueError, match="requires experts_shared_outer_loras"):
+        LoRAConfig(experts_shared_outer_separate_gate_up=True).validate()
