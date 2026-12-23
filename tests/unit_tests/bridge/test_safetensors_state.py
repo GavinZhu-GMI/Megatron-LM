@@ -281,3 +281,33 @@ def test_save_rejects_invalid_source_key_renames(tmp_path, distributed_save, ren
             distributed_save=distributed_save,
             source_key_renames=renames,
         )
+
+
+@pytest.mark.parametrize("folder", [None, "", "weights/"], ids=["no-index", "root", "subfolder"])
+def test_hub_download_skips_unindexed_subfolders(monkeypatch, tmp_path, folder):
+    """gpt-oss has a second full copy under original/; an index may also name nested shards."""
+    from huggingface_hub.utils import filter_repo_objects
+
+    index = "model.safetensors.index.json"
+    shard = f"{folder or ''}model-00001-of-00001.safetensors"
+    # The reader scans the root files for keys that the index does not name.
+    root = "mtp.safetensors"
+    repo = [shard, root, "config.json", "original/model--00001-of-00007.safetensors"]
+    if folder is not None:
+        repo.append(index)
+    fetched = set()
+
+    def snapshot_download(*, revision, allow_patterns, ignore_patterns=None, **_):
+        # Both downloads come from one commit, also when the branch moves in between.
+        assert revision == (tmp_path.name if fetched else "main")
+        for name in filter_repo_objects(
+            repo, allow_patterns=allow_patterns, ignore_patterns=ignore_patterns
+        ):
+            fetched.add(name)
+            if name == index:
+                (tmp_path / index).write_text(json.dumps({"weight_map": {"a.weight": shard}}))
+        return str(tmp_path)
+
+    monkeypatch.setattr("huggingface_hub.snapshot_download", snapshot_download)
+    assert SafeTensorsStateSource._resolve_path("org/model", "main") == tmp_path
+    assert fetched == ({shard, root} if folder is None else {shard, root, index})

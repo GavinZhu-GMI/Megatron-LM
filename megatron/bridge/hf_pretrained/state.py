@@ -25,7 +25,7 @@ import re
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Mapping
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path, PureWindowsPath
 from typing import (
     Any,
@@ -728,16 +728,28 @@ class SafeTensorsStateSource(StateSource):
 
             # Not a local directory, so we assume it's a model ID
             # on the Hugging Face Hub.
-            return Path(
-                snapshot_download(
-                    repo_id=str(model_name_or_path),
+            download = partial(
+                snapshot_download,
+                repo_id=str(model_name_or_path),
+                local_files_only=HF_HUB_OFFLINE,
+            )
+            index_name = "model.safetensors.index.json"
+            # "*" also matches "/": without the ignore pattern, the second full copy of the
+            # weights that some repositories keep in a subfolder is fetched too.
+            path = Path(
+                download(
                     revision=revision,
-                    local_files_only=HF_HUB_OFFLINE,
-                    allow_patterns=["*.safetensors", "model.safetensors.index.json"],
-                    # Ignore other large files.
-                    ignore_patterns=["*.bin", "*.pt", "*.pth"],
+                    allow_patterns=[index_name, "*.safetensors"],
+                    ignore_patterns=["*/*"],
                 )
             )
+            index = path / index_name
+            if index.exists():
+                shards = set(json.loads(index.read_text())["weight_map"].values())
+                # path.name is the commit: a branch may have moved since the first download.
+                if nested := sorted(shard for shard in shards if "/" in shard):
+                    download(allow_patterns=nested, revision=path.name)
+            return path
         except (ImportError, HfHubHTTPError, ValueError) as e:
             logger.warning(
                 f"Failed to download '{model_name_or_path}' from HuggingFace Hub: {e}. "
