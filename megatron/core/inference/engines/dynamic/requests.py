@@ -31,7 +31,7 @@ from megatron.core.inference.inference_request import (
     ResumedGeneration,
     Status,
 )
-from megatron.core.inference.sampling_params import SamplingParams, is_no_op_top_k
+from megatron.core.inference.sampling_params import NO_LORA, SamplingParams, is_no_op_top_k
 from megatron.core.utils import internal_api, nvtx_range_pop, nvtx_range_push
 
 logger = logging.getLogger(__name__)
@@ -395,6 +395,14 @@ class RequestIntakeMixin:
         if seed_error is not None:
             request.status = Status.FAILED
             request.add_event_error_nontransient(ValueError(seed_error))
+
+        slot, slots = request.sampling_params.lora_slot, self.context.config.lora_slots
+        servable = {None} if slots is None else {NO_LORA, *slots.filled}
+        if slot not in servable:
+            request.status = Status.FAILED
+            request.add_event_error_nontransient(
+                ValueError(f"lora_slot={slot}: this engine serves {sorted(servable, key=str)}")
+            )
 
         assert (
             request.sampling_params.num_tokens_to_generate is None

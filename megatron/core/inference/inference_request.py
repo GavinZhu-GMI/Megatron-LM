@@ -1291,7 +1291,11 @@ class DynamicInferenceRequest(InferenceRequest):
         # temperature reaches a division.
         neutral = _GREEDY_SAMPLING_METADATA if sp.is_greedy else {}
         return [
-            (-1 if field == "seed" and sp.seed is None else neutral.get(field, getattr(sp, field)))
+            (
+                -1
+                if field in ("seed", "lora_slot") and getattr(sp, field) is None
+                else neutral.get(field, getattr(sp, field))
+            )
             for field, _ in self.get_metadata_types()
         ]
 
@@ -1314,6 +1318,7 @@ class DynamicInferenceRequest(InferenceRequest):
             ("top_n_logprobs", torch.int32),
             ("seed", torch.int64),
             ("is_greedy", torch.bool),
+            ("lora_slot", torch.int32),
         ]
 
     def add_event(

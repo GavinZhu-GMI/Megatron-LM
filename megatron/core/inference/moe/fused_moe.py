@@ -22,6 +22,7 @@ from megatron.core.inference.moe.permute import (
     permute_tokens,
     unpermute_tokens,
 )
+from megatron.core.inference.moe.slot_rows import ExpertSlotRows
 from megatron.core.inference.quantization.mxfp8_quantize import (
     MXFP8_SCALE_ROW_BLOCK,
     mxfp8_quantize_rows,
@@ -177,6 +178,7 @@ def mcore_fused_moe(
     batch_invariant_kwargs: Optional[EPInvariantCombineArgs] = None,
     fc1_adapter: Optional[GroupedAdapter] = None,
     fc2_adapter: Optional[GroupedAdapter] = None,
+    adapter_keys: Optional[tuple[torch.Tensor, int]] = None,
 ) -> torch.Tensor:
     """Fused MoE: permute -> pad -> FC1 -> activation -> FC2 -> unpad -> unpermute.
 
@@ -210,6 +212,9 @@ def mcore_fused_moe(
             mode. When supplied, the fused MoE returns this rank's subtree partial.
         fc1_adapter: optional LoRA of FC1, added to its output. BF16 only.
         fc2_adapter: the same for FC2.
+        adapter_keys: several LoRAs in the batch: the [max_tokens, topk] int32 group that each
+            pair takes in the adapters (-1 for none), and the number of groups. The adapters then
+            get rows grouped by it. Otherwise their groups are the experts.
 
     Returns:
         [max_tokens, hidden_size] output, allocated in fp32 when out is omitted.
@@ -289,9 +294,24 @@ def mcore_fused_moe(
             row_alignment=MXFP8_SCALE_ROW_BLOCK if use_mxfp8 else 1,
             zero_padding=batch_invariant_mode and use_mxfp8,
             return_batch_invariant_inverse_map=use_inverse_map,
-            return_slot_map=not use_inverse_map,
+            return_slot_map=not use_inverse_map or adapter_keys is not None,
         )
+    slot_rows = None
+    if adapter_keys is not None:
+        *permuted, pair_rows = permuted
+        slot_rows = ExpertSlotRows(hidden_states, probs, *adapter_keys, valid_tokens, pair_rows)
+        if not use_inverse_map:
+            permuted.append(pair_rows)
     hidden_states, permuted_probs, permutation_map, offs, combine_map = permuted
+
+    def add_adapter(output: torch.Tensor, adapter: Optional[GroupedAdapter], x: torch.Tensor):
+        if adapter is None:
+            return
+        if slot_rows is None:
+            add_used_rows_(output, adapter(x, offs), offs[-1:])
+        else:
+            blocks = adapter(x, slot_rows.ends)
+            add_used_rows_(output, blocks, slot_rows.ends[-1:], slot_rows.base_row)
 
     # --- FC1 -> activation -> FC2 ---
     # Quantize if MXFP8 path and hidden_states not already quantized (fused permute+quant
@@ -301,8 +321,9 @@ def mcore_fused_moe(
             hidden_states, offs[-1:] if batch_invariant_mode else None
         )
     fc1_output = mm_fn(hidden_states, fc1_weight, offs)
-    if fc1_adapter is not None:
-        add_used_rows_(fc1_output, fc1_adapter(hidden_states, offs), offs[-1:])
+    add_adapter(
+        fc1_output, fc1_adapter, hidden_states if slot_rows is None else slot_rows.hidden_states
+    )
 
     # offs[-1:] is a 1-element view pointing to inclusive_expert_offsets[-1] — the total
     # number of rows actually used by experts this iteration (valid tokens + alignment
@@ -340,8 +361,11 @@ def mcore_fused_moe(
             activation_out, n_used if batch_invariant_mode else None
         )
     fc2_output = mm_fn(activation_out, fc2_weight, offs)
-    if fc2_adapter is not None:
-        add_used_rows_(fc2_output, fc2_adapter(activation_out, offs), offs[-1:])
+    add_adapter(
+        fc2_output,
+        fc2_adapter,
+        activation_out if slot_rows is None else slot_rows.take(activation_out),
+    )
     if batch_invariant_kwargs is not None:
         assert batch_invariant_mode, "moe_ep_invariant_combine requires batch-invariant mode"
         expert_tp_group = batch_invariant_kwargs.expert_tp_group

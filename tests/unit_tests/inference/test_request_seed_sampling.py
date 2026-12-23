@@ -182,12 +182,30 @@ def test_cuda_seeded_sampling_distribution():
     assert abs((sampled == 1).float().mean().item() - 0.8) < 0.02
 
 
-@pytest.mark.parametrize("backend,speculative", [("flashinfer", 0), ("torch", 2), ("torch", 0)])
+# Unrefused, a request without a slot or with an empty one would sample from the base model, and a
+# slot on an engine without them from the model's own adapters.
+@pytest.mark.parametrize(
+    "backend, speculative, filled, sampling, message",
+    [
+        ("flashinfer", 0, None, {"seed": 42}, "Request-local seeds"),
+        ("torch", 2, None, {"seed": 42}, "Request-local seeds"),
+        ("torch", 0, None, {"seed": 42}, "Request-local seeds"),
+        ("torch", 0, {0}, {}, "lora_slot=None"),
+        ("torch", 0, {0}, {"lora_slot": 1}, "lora_slot=1"),
+        ("torch", 0, None, {"lora_slot": 0}, "lora_slot=0"),
+    ],
+)
 @pytest.mark.asyncio
-async def test_unsupported_seed_returns_failed_request(backend, speculative):
+async def test_unsupported_request_returns_failed_request(
+    backend, speculative, filled, sampling, message
+):
     engine = object.__new__(DynamicInferenceEngine)
     engine.context = SimpleNamespace(
-        config=SimpleNamespace(sampling_backend=backend, num_speculative_tokens=speculative),
+        config=SimpleNamespace(
+            sampling_backend=backend,
+            num_speculative_tokens=speculative,
+            lora_slots=None if filled is None else SimpleNamespace(filled=filled),
+        ),
         request_metadata={},
         max_sequence_length=16,
         max_tokens=16,
@@ -210,7 +228,7 @@ async def test_unsupported_seed_returns_failed_request(backend, speculative):
         request_id=1,
         prompt="",
         prompt_tokens=torch.tensor([1]),
-        sampling_params=SamplingParams(seed=42, termination_id=0, num_tokens_to_generate=1),
+        sampling_params=SamplingParams(**sampling, termination_id=0, num_tokens_to_generate=1),
     )
     future = engine._add_request(req)
     assert future.done()
@@ -221,7 +239,7 @@ async def test_unsupported_seed_returns_failed_request(backend, speculative):
     ]
     assert len(errors) == 1
     assert isinstance(errors[0], ValueError)
-    assert "Request-local seeds" in str(errors[0])
+    assert message in str(errors[0])
     assert engine.waiting_request_ids == []
     assert engine.failed_request_ids == [1]
     engine._send_requests_to_coordinator.assert_called_once_with([result])

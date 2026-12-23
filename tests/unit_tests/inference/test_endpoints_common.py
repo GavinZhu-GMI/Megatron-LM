@@ -490,6 +490,7 @@ _ENGINE_OWNED_FIELDS = {
     "streaming",
     "do_kv_handoff",
     "is_greedy",
+    "lora_slot",
 }
 _EVERY_FIELD_REQUEST = {
     "seed": 42,

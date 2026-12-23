@@ -7,7 +7,9 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from megatron.core.inference.lora_slots import LoRASlots
 from megatron.core.inference.moe.activations import add_used_rows_
+from megatron.core.inference.sampling_params import NO_LORA
 from megatron.core.inference.utils import InferenceMode
 from megatron.core.models.gpt.gpt_layer_specs import get_gpt_decoder_block_spec
 from megatron.core.models.gpt.gpt_model import GPTModel
@@ -165,6 +167,51 @@ def test_adapters_reach_the_inference_model_and_give_the_training_bits(ep_size):
                 assert not torch.equal(get(left)(x)[0], get(right)(x)[0]), name
 
 
+def test_each_token_of_a_mixed_batch_gets_the_bits_of_its_own_lora(ep_size):
+    """Three LoRAs and the base model share a batch; each row equals that model's training forward.
+
+    Catches a token that takes another slot's weights, an expert row added at the wrong place, a
+    slot lost in the expert all-gather, and a LoRA's rows changing with who shares the batch.
+    """
+    train = _lora(_model(ep_size, "transformer_engine"))
+    infer = _lora(_model(ep_size, "inference_optimized"))
+    slots = LoRASlots(infer, num_slots=4, max_tokens=64)
+    NVLSAllGatherVDispatcher.set_real_token_count_tensor(
+        torch.tensor([45], dtype=torch.int32, device="cuda")
+    )
+    # 48 rows, the last 3 are padding of a CUDA graph; the ranks hold different requests.
+    requests = torch.tensor([2, NO_LORA, 0, 2, 3, 0], dtype=torch.int32)
+    requests = requests.roll(torch.distributed.get_rank())
+    lengths = torch.tensor([1, 7, 16, 4, 12, 5], dtype=torch.int32)
+    slot_of_row = torch.repeat_interleave(requests, lengths).cuda()
+    x = torch.randn(48, 1, 64, device="cuda", dtype=torch.bfloat16)
+    modules = {
+        "qkv": lambda layer: layer.self_attention.linear_qkv,
+        "proj": lambda layer: layer.self_attention.linear_proj,
+        "mlp": lambda layer: layer.mlp,
+    }
+    adapters = [p for name, p in train.named_parameters() if ".adapter." in name]
+    left, right = train.decoder.layers[0], infer.decoder.layers[0]
+    want = {}
+    with torch.no_grad(), set_batch_invariant_mode(True, backend="te_native"):
+        for slot in (0, 2, 3, NO_LORA):
+            for parameter in adapters:
+                parameter.normal_(std=0.0 if slot == NO_LORA else 0.1 * (slot + 1))
+            swap_model_weights([train], [infer], refit_method="gloo")
+            if slot != NO_LORA:
+                slots.store(slot)
+            for name, get in modules.items():
+                want[slot, name] = get(left)(x)[0]
+        slots.stage(requests, lengths)
+        with InferenceMode.active():
+            for name, get in modules.items():
+                got = get(right)(x)[0]
+                for slot in (0, 2, 3, NO_LORA):
+                    rows = torch.nonzero(slot_of_row == slot)[:, 0]
+                    assert torch.equal(got[rows], want[slot, name][rows]), (name, slot)
+                assert not torch.equal(want[0, name], want[2, name])
+
+
 @pytest.mark.parametrize(
     "options, peft, message",
     [
@@ -185,6 +232,23 @@ def test_expert_kernels_without_an_adapter_input_are_refused(options, peft, mess
         groups = ProcessGroupCollection.use_mpu_process_groups()
         with pytest.raises(NotImplementedError, match=message):
             apply_lora(model, dataclasses.replace(PEFT, **settings), pg_collection=groups)
+    finally:
+        Utils.destroy_model_parallel()
+
+
+def test_slots_that_the_products_cannot_serve_are_refused():
+    """Unrefused, the first two would sample some layers with another request's LoRA."""
+    Utils.initialize_model_parallel()
+    model_parallel_cuda_manual_seed(123)
+    try:
+        with pytest.raises(NotImplementedError, match="inference_optimized"):
+            LoRASlots(_lora(_model(1, "transformer_engine")), num_slots=2, max_tokens=64)
+        # The output layer gets one row per request, not per token of the step.
+        head = dataclasses.replace(PEFT, target_modules=[*PEFT.target_modules, "output_layer"])
+        with pytest.raises(NotImplementedError, match="output_layer"):
+            LoRASlots(_lora(_model(1, "inference_optimized"), head), num_slots=2, max_tokens=64)
+        with pytest.raises(ValueError, match="1024 groups"):
+            LoRASlots(_lora(_model(1, "inference_optimized")), num_slots=256, max_tokens=64)
     finally:
         Utils.destroy_model_parallel()
 

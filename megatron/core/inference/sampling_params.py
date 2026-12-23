@@ -9,6 +9,9 @@ from typing import List, Optional
 # a much smaller one overflows fp32.
 GREEDY_TEMPERATURE = 1e-6
 
+# The `lora_slot` of a request that samples from the base model.
+NO_LORA = -1
+
 
 def is_no_op_top_k(top_k):
     """True where a top-k value does not truncate (top_k <= 0 is the disabled sentinel).
@@ -72,6 +75,10 @@ class SamplingParams:
 
     # Optional request-local RNG; independent of dynamic batch position.
     seed: Optional[int] = None
+
+    # The LoRA that samples, one of `InferenceConfig.lora_slots`, or `NO_LORA`. Required
+    # with LoRA slots, refused without them.
+    lora_slot: Optional[int] = None
 
     # Greedy decoding: the lowest-index argmax of the logits, ignoring temperature, top_k and
     # top_p. Set it directly, or pass a temperature of 0 (below GREEDY_TEMPERATURE) or top_k=1;

@@ -26,7 +26,7 @@ from megatron.core.inference.contexts.dynamic_context import (
 from megatron.core.inference.inference_request import DynamicInferenceRequest
 from megatron.core.inference.sampling.flashinfer_sampling import FlashInferSampling
 from megatron.core.inference.sampling.torch_sampling import TorchSampling
-from megatron.core.inference.sampling_params import SamplingParams
+from megatron.core.inference.sampling_params import NO_LORA, SamplingParams
 from megatron.core.inference.symmetric_memory import SymmetricMemoryManager
 from megatron.core.models.hybrid.hybrid_layer_allocation import Symbols
 from megatron.core.tensor_parallel.random import model_parallel_cuda_manual_seed
@@ -2170,6 +2170,44 @@ class TestDynamicContext:
 
         with pytest.raises(RuntimeError, match=expected_message):
             ctx.resolve_requests(torch.tensor(mask, dtype=torch.int32))
+
+    @pytest.mark.internal
+    @rounder_override(64)
+    def test_each_step_publishes_the_lora_slot_of_every_active_request(self):
+        """Catches slots that stay behind when requests move to fill a finished one's row."""
+        ctx = self._get_dynamic_context(
+            params_dtype=torch.float32,
+            num_layers=2,
+            kv_channels=8,
+            num_attention_heads=2,
+            max_sequence_length=128,
+            buffer_size_gb=0.01,
+            block_size_tokens=32,
+            max_tokens=None,
+        )
+        steps = []
+        ctx.lora_slots = SimpleNamespace(
+            stage=lambda slots, counts, non_blocking: steps.append(
+                (slots.tolist(), counts.tolist())
+            )
+        )
+        for request_id, (length, slot) in enumerate([(5, 2), (3, 0), (4, NO_LORA)]):
+            ctx.add_request(
+                DynamicInferenceRequest(
+                    request_id=request_id,
+                    prompt_tokens=torch.arange(length, device="cuda"),
+                    sampling_params=SamplingParams(
+                        num_tokens_to_generate=8, termination_id=-1, lora_slot=slot
+                    ),
+                )
+            )
+        ctx.initialize_attention_state()
+        ctx.update_requests(torch.tensor([0, 1, 1], dtype=torch.int32), torch.tensor([7, 8, 9]))
+        ctx.initialize_attention_state()
+        assert steps[0] == ([2, 0, NO_LORA], [5, 3, 4])
+        slot_of_request = dict(zip(ctx.request_ids[:2].tolist(), steps[1][0]))
+        assert slot_of_request == {1: 0, 2: NO_LORA}
+        assert steps[1][1] == [1, 1]
 
     @pytest.mark.internal
     @rounder_override(64)

@@ -138,38 +138,49 @@ def padded_squared_relu(
 def _add_rows_kernel(
     out_ptr,
     block_ptr,
+    out_row_ptr,
     n_used_ptr,
     out_columns,
     N,
     max_rows,
     BLOCK_N: tl.constexpr,
     NUM_BLOCKS: tl.constexpr,  # grid size (fixed for CG)
+    HAS_ROWS: tl.constexpr,
 ):
-    """Add a [max_rows, N] block to columns of ``out``, in the rows below n_used only."""
+    """Add the rows below n_used of a [max_rows, N] block to columns of ``out``."""
     pid = tl.program_id(0)
     n_used = tl.load(n_used_ptr)
     if pid >= n_used:
         return
     for row in tl.range(pid, tl.minimum(n_used, max_rows), NUM_BLOCKS):
+        out_row = row
+        if HAS_ROWS:
+            out_row = tl.load(out_row_ptr + row)
         for n in tl.range(0, N, BLOCK_N):
             o = n + tl.arange(0, BLOCK_N)
             m = o < N
-            at = out_ptr + row.to(tl.int64) * out_columns + o
+            at = out_ptr + out_row.to(tl.int64) * out_columns + o
             total = tl.load(at, mask=m).to(tl.float32) + tl.load(
                 block_ptr + row.to(tl.int64) * N + o, mask=m
             ).to(tl.float32)
             tl.store(at, total.to(tl.bfloat16), mask=m)
 
 
-def add_used_rows_(out: torch.Tensor, blocks: list[torch.Tensor], n_used: torch.Tensor) -> None:
-    """``out[:n_used] += cat(blocks, dim=1)[:n_used]`` in place, for BF16 rows.
+def add_used_rows_(
+    out: torch.Tensor,
+    blocks: list[torch.Tensor],
+    n_used: torch.Tensor,
+    out_rows: Optional[torch.Tensor] = None,
+) -> None:
+    """``out[out_rows[:n_used]] += cat(blocks, dim=1)[:n_used]`` in place, for BF16 rows.
 
     Args:
         out: [output_size, columns] BF16 grouped-GEMM output.
-        blocks: BF16 tensors of output_size rows whose widths sum to ``columns``.
-        n_used: scalar int32 CUDA tensor = inclusive_expert_offsets[-1].
+        blocks: BF16 tensors with the same number of rows, whose widths sum to ``columns``.
+        n_used: scalar int32 CUDA tensor, the number of rows of the blocks in use.
+        out_rows: int32 distinct row of ``out`` for each row of the blocks; the same row if None.
     """
-    max_rows, columns = out.shape
+    max_rows, columns = blocks[0].shape[0], out.shape[1]
     assert sum(block.shape[1] for block in blocks) == columns
     assert all(t.dtype == torch.bfloat16 and t.is_contiguous() for t in (out, *blocks))
     num_blocks = min(max_rows, 512)
@@ -179,12 +190,14 @@ def add_used_rows_(out: torch.Tensor, blocks: list[torch.Tensor], n_used: torch.
         _add_rows_kernel[(num_blocks,)](
             out[:, start:],
             block,
+            n_used if out_rows is None else out_rows,
             n_used,
             columns,
             width,
             max_rows,
             BLOCK_N=min(triton.next_power_of_2(width), 1024),
             NUM_BLOCKS=num_blocks,
+            HAS_ROWS=out_rows is not None,
         )
         start += width
 
