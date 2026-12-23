@@ -1500,6 +1500,8 @@ def _instrument_attention_runtime(module, runtime):
             runtime["swa-kernel-calls"] += 1
         else:
             runtime["full-attention-kernel-calls"] += 1
+        if kwargs["softmax_offset"] is not None and module._resolve_flash_version()[0]:
+            runtime["sink-correction-calls"] += 1  # FA4 applies the sink in the kernel
         return original_flash(*args, **kwargs)
 
     module.flash_decode_and_prefill = traced_flash

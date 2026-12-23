@@ -2823,6 +2823,29 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
                 "log_max_attention_logit."
             )
 
+        # TE keeps sink softmax off FlashAttention, so this mode calls FlashAttention-4 itself.
+        self._sink_flash_attention_4 = (
+            self.config.batch_invariant_mode and self.config.softmax_type != "vanilla"
+        )
+        if self._sink_flash_attention_4:
+            # TE before 2.20 does not keep the scale. The default is TE's: 1 / sqrt(head dim).
+            self.softmax_scale = softmax_scale or (k_channels or self.config.kv_channels) ** -0.5
+            # Refused in forward, not here: dynamic inference builds this module and calls
+            # FlashAttention itself.
+            unsupported = {
+                "flash_attention_version other than 4": self.config.flash_attention_version != 4,
+                "context parallelism": self.config.context_parallel_size > 1,
+                "FP8 or FP4": bool(self.config.fp8 or self.config.fp4),
+                "attention dropout": bool(
+                    self.config.attention_dropout if attention_dropout is None else attention_dropout
+                ),
+                "qk_clip or log_max_attention_logit": bool(
+                    self.config.qk_clip or self.config.log_max_attention_logit
+                ),
+                "attn_logit_softcapping": self.config.attn_logit_softcapping is not None,
+            }
+            self._sink_unsupported = [name for name, is_set in unsupported.items() if is_set]
+
         # This check is important as CP config can be disabled while having a valid CP group
         # Example - Disabling CP for encoder while a valid CP group exists for decoder
         if self.config.context_parallel_size > 1:
@@ -3077,6 +3100,76 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
                 bf16_backward=bf16_backward,
             )
 
+    def _forward_sink_flash_attention_4(
+        self,
+        query: Tensor,
+        key: Tensor,
+        value: Tensor,
+        attn_mask_type: AttnMaskType,
+        qkv_format: str,
+        packed_seq_params: Optional[PackedSeqParams],
+    ) -> Tensor:
+        """Causal attention with a sink logit, by the kernel that dynamic inference runs."""
+        from flash_attn.cute import flash_attn_func, flash_attn_varlen_func
+
+        # attention.py imports this module
+        from megatron.core.transformer.attention import check_fa4_sink_support
+
+        if self._sink_unsupported:
+            raise ValueError(
+                f"Batch-invariant attention with softmax_type={self.config.softmax_type!r} "
+                f"does not support {', '.join(self._sink_unsupported)}."
+            )
+        check_fa4_sink_support()
+        if attn_mask_type is AttnMaskType.no_mask and query.size(0) == 1 and qkv_format == "sbhd":
+            # a decode step of static inference: the one query sees every key it is given
+            attn_mask_type = AttnMaskType.causal
+        if attn_mask_type not in (AttnMaskType.causal, AttnMaskType.padding_causal):
+            raise ValueError(f"Batch-invariant sink softmax is causal only, got {attn_mask_type}.")
+        windowed = is_layer_window_attention(
+            self.config.window_size, self.config.window_attn_skip_freq, self.layer_number
+        )
+        kwargs: dict[str, Any] = dict(
+            causal=True,
+            window_size=self.config.window_size if windowed else (None, None),
+            softmax_scale=self.softmax_scale,
+            learnable_sink=self.softmax_offset,
+            num_splits=1,
+            deterministic=self.config.deterministic_mode,
+        )
+        if qkv_format == "sbhd":
+            if attn_mask_type is not AttnMaskType.causal:
+                raise ValueError("Batch-invariant sink softmax takes padded sequences as thd only.")
+            q, k, v = (tensor.transpose(0, 1).contiguous() for tensor in (query, key, value))
+            output, _ = flash_attn_func(q, k, v, **kwargs)
+            return output.transpose(0, 1).flatten(-2)
+        if qkv_format != "thd" or packed_seq_params is None:
+            raise ValueError(f"Batch-invariant sink softmax takes sbhd or thd, got {qkv_format}.")
+
+        # cu_seqlens counts the real tokens, cu_seqlens_padded where each sequence starts
+        lengths = packed_seq_params.cu_seqlens_q.diff()
+        starts = packed_seq_params.cu_seqlens_q_padded
+        if starts is None:
+            starts = packed_seq_params.cu_seqlens_q
+        longest = int(starts.diff().max())
+        output, _ = flash_attn_varlen_func(
+            query,
+            key,
+            value,
+            cu_seqlens_q=starts,
+            cu_seqlens_k=starts,
+            max_seqlen_q=longest,
+            max_seqlen_k=longest,
+            seqused_q=lengths,
+            seqused_k=lengths,
+            **kwargs,
+        )
+        # the kernel leaves the rows of padding tokens unwritten
+        position = torch.arange(output.shape[0], device=output.device)
+        sequence = torch.bucketize(position, starts[1:], right=True).clamp(max=len(lengths) - 1)
+        is_padding = position - starts[sequence] >= lengths[sequence]
+        return output.masked_fill(is_padding[:, None, None], 0).flatten(-2)
+
     def _forward(
         self,
         query: Tensor,
@@ -3104,6 +3197,13 @@ class TEDotProductAttention(te.pytorch.DotProductAttention):
             else {}
         )
         qkv_format = packed_seq_kwargs.get('qkv_format', self.qkv_format)
+
+        if self._sink_flash_attention_4:
+            if attention_bias is not None:
+                raise ValueError("Batch-invariant sink softmax does not support attention bias.")
+            return self._forward_sink_flash_attention_4(
+                query, key, value, attn_mask_type, qkv_format, packed_seq_params
+            )
 
         if self.config.attention_cp_layout == "contiguous" and get_pg_size(self.cp_group) > 1:
             if attention_bias is not None:

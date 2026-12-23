@@ -91,13 +91,25 @@ if not HAVE_FA3:
 # FA4 is its own flash-attn-4 distribution, installed into the flash_attn namespace;
 # family=4 reads its version (flash_attn.__version__ is FA2's).
 _MIN_FA4_VERSION = "4.0.0b20"
+# Earlier releases take a bf16 learnable_sink only and give it no gradient.
+_MIN_FA4_SINK_VERSION = "4.0.0b26"
 flash_attn4_varlen_func = None
 try:
     HAVE_FA4 = is_fa_min_version(_MIN_FA4_VERSION, family=4)
     if HAVE_FA4:
         from flash_attn.cute import flash_attn_varlen_func as flash_attn4_varlen_func
+    HAVE_FA4_SINK = is_fa_min_version(_MIN_FA4_SINK_VERSION, family=4)
 except ImportError:
-    HAVE_FA4 = False
+    HAVE_FA4 = HAVE_FA4_SINK = False
+
+
+def check_fa4_sink_support() -> None:
+    """Raise when the installed FlashAttention-4 cannot apply a sink softmax."""
+    if not HAVE_FA4_SINK:
+        raise RuntimeError(
+            f"A sink softmax with FlashAttention-4 needs flash-attn-4 >= {_MIN_FA4_SINK_VERSION}."
+        )
+
 
 try:
     from flash_mla import flash_mla_with_kvcache, get_mla_metadata
@@ -961,8 +973,9 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         learnable softmax in :class:`DotProductAttention` and (for TE) in
         :class:`TEDotProductAttention`. The dynamic-inference path bypasses
         ``self.core_attention`` and calls flash-attention kernels directly,
-        so we plumb the offset back out here and apply the correction as a
-        post-hoc rescale of the flash-attention output.
+        so we plumb the offset back out here. FlashAttention-4 takes it as an
+        argument; for the other versions the correction is a post-hoc rescale of
+        the flash-attention output.
 
         Returns:
             * ``None`` when ``config.softmax_type == "vanilla"`` (no correction).
@@ -1204,8 +1217,9 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
             is_decode_only (bool): True if batch is decode only.
             softmax_offset (Optional[Tensor]): Per-head sink (off-by-one or
                 learnable) logit. Shape ``[num_attention_heads_per_partition]``.
-                When provided, the flash-attention output is post-corrected
-                by ``out *= sigmoid(log_sum_exp - softmax_offset)`` so that
+                FlashAttention-4 takes it as ``learnable_sink``. The output of the
+                other versions is post-corrected by
+                ``out *= sigmoid(log_sum_exp - softmax_offset)``. In both cases
                 the attention probabilities match
                 ``exp(qk_i) / (exp(softmax_offset) + sum_j exp(qk_j))`` —
                 the same denominator-with-sink formulation used by the
@@ -1229,11 +1243,13 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
         else:
             window_size = (-1, -1)
 
-        # Whether we need to retrieve LSE from the flash-attn kernels to apply
-        # the sink (off-by-one / learnable) softmax correction post-hoc.
+        # Whether we need to retrieve LSE from the flash-attn kernels before FlashAttention-4
+        # to apply the sink (off-by-one / learnable) softmax correction post-hoc.
         need_lse = softmax_offset is not None
 
         use_fa4, use_fa3 = self._resolve_flash_version()
+        if use_fa4 and softmax_offset is not None:
+            check_fa4_sink_support()
 
         # Flash attn kernel.
         if not is_decode_only:
@@ -1242,7 +1258,7 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
             softcap = self.config.attn_logit_softcapping
             softcap_kwargs = {} if softcap is None else {"softcap": softcap}
             if use_fa4:
-                output_total, softmax_lse = flash_attn4_varlen_func(
+                output_total, _ = flash_attn4_varlen_func(
                     q,
                     k,
                     v,
@@ -1255,7 +1271,7 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                     causal=True,
                     window_size=window_size,
                     num_splits=self._fa4_num_splits(q.device),
-                    return_lse=need_lse,
+                    learnable_sink=softmax_offset,
                     **softcap_kwargs,
                 )
             elif use_fa3:
@@ -1311,7 +1327,7 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                 else:
                     output_total = fa2_ret
                     softmax_lse = None
-            if need_lse:
+            if need_lse and not use_fa4:
                 # output_total: (total_q, H, D); softmax_lse: (H, total_q)
                 output_total = self._apply_sink_softmax_correction_varlen(
                     output_total, softmax_lse, softmax_offset
@@ -1390,7 +1406,7 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                     q_varlen = q.reshape(-1, q.shape[-2], q.shape[-1])
                     decode_softcap = self.config.attn_logit_softcapping
                     softcap_kwargs = {} if decode_softcap is None else {"softcap": decode_softcap}
-                    output_total, softmax_lse = flash_attn4_varlen_func(
+                    output_total, _ = flash_attn4_varlen_func(
                         q_varlen,
                         k,
                         v,
@@ -1403,14 +1419,9 @@ class Attention(MegatronModule, TwoStageAttentionLayer, ABC):
                         causal=True,
                         window_size=window_size,
                         num_splits=self._fa4_num_splits(q.device),
-                        return_lse=need_lse,
+                        learnable_sink=softmax_offset,
                         **softcap_kwargs,
                     )
-                    if need_lse:
-                        # output_total: (B*S, H, D); softmax_lse: (H, B*S)
-                        output_total = self._apply_sink_softmax_correction_varlen(
-                            output_total, softmax_lse, softmax_offset
-                        )
                     # Reshape back to (B, S, H, D)
                     output_total = output_total.reshape(
                         num_requests, tokens_per_request, *output_total.shape[1:]
