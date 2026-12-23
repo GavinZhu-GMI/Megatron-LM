@@ -467,7 +467,9 @@ class ParallelLinearAdapter(nn.Module):
             x, _ = self.linear_in(x)
 
         x = self.activation(x)
-        x = x * (self.alpha / self.dim)
+        scale = self.alpha / self.dim
+        if scale != 1:  # each adapter's kernel counts in a decode step
+            x = x * scale
 
         if self.config.cpu_offloading and self.config.cpu_offloading_activations:
             x.activation_offloading = True
