@@ -12,6 +12,7 @@ from typing import Any, Callable, Dict, Optional
 import torch
 
 from megatron.core.inference.moe.activations import (
+    add_used_rows_,
     padded_squared_relu,
     padded_swiglu,
     squared_relu_and_quantize_mxfp8,
@@ -50,6 +51,11 @@ try:
     HAVE_SCALED_GMM = True
 except ImportError:
     HAVE_SCALED_GMM = False
+
+
+# (rows grouped by expert, end offset of each expert's group) -> what to add to the GEMM's output,
+# as blocks of its columns.
+GroupedAdapter = Callable[[torch.Tensor, torch.Tensor], list[torch.Tensor]]
 
 
 class ActivationType(Enum):
@@ -169,6 +175,8 @@ def mcore_fused_moe(
     out: torch.Tensor = None,
     activation_clamp_scale: Optional[float] = None,
     batch_invariant_kwargs: Optional[EPInvariantCombineArgs] = None,
+    fc1_adapter: Optional[GroupedAdapter] = None,
+    fc2_adapter: Optional[GroupedAdapter] = None,
 ) -> torch.Tensor:
     """Fused MoE: permute -> pad -> FC1 -> activation -> FC2 -> unpad -> unpermute.
 
@@ -200,6 +208,8 @@ def mcore_fused_moe(
             square, bounding the activation output by ``s ** 2``.
         batch_invariant_kwargs: optional EP-invariant combine settings for batch-invariant
             mode. When supplied, the fused MoE returns this rank's subtree partial.
+        fc1_adapter: optional LoRA of FC1, added to its output. BF16 only.
+        fc2_adapter: the same for FC2.
 
     Returns:
         [max_tokens, hidden_size] output, allocated in fp32 when out is omitted.
@@ -211,6 +221,7 @@ def mcore_fused_moe(
 
     max_tokens = hidden_states.shape[0]
     use_mxfp8 = isinstance(fc1_weight, MXFP8Tensor)
+    assert not use_mxfp8 or (fc1_adapter is None and fc2_adapter is None), "adapters need BF16"
     batch_invariant_mode = batch_invariant.enabled()
     use_fused_activation_quant = (
         use_mxfp8
@@ -290,6 +301,8 @@ def mcore_fused_moe(
             hidden_states, offs[-1:] if batch_invariant_mode else None
         )
     fc1_output = mm_fn(hidden_states, fc1_weight, offs)
+    if fc1_adapter is not None:
+        add_used_rows_(fc1_output, fc1_adapter(hidden_states, offs), offs[-1:])
 
     # offs[-1:] is a 1-element view pointing to inclusive_expert_offsets[-1] — the total
     # number of rows actually used by experts this iteration (valid tokens + alignment
@@ -327,6 +340,8 @@ def mcore_fused_moe(
             activation_out, n_used if batch_invariant_mode else None
         )
     fc2_output = mm_fn(activation_out, fc2_weight, offs)
+    if fc2_adapter is not None:
+        add_used_rows_(fc2_output, fc2_adapter(activation_out, offs), offs[-1:])
     if batch_invariant_kwargs is not None:
         assert batch_invariant_mode, "moe_ep_invariant_combine requires batch-invariant mode"
         expert_tp_group = batch_invariant_kwargs.expert_tp_group

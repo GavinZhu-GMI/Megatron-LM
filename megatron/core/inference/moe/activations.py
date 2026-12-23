@@ -135,6 +135,61 @@ def padded_squared_relu(
 
 
 @triton.jit
+def _add_rows_kernel(
+    out_ptr,
+    block_ptr,
+    n_used_ptr,
+    out_columns,
+    N,
+    max_rows,
+    BLOCK_N: tl.constexpr,
+    NUM_BLOCKS: tl.constexpr,  # grid size (fixed for CG)
+):
+    """Add a [max_rows, N] block to columns of ``out``, in the rows below n_used only."""
+    pid = tl.program_id(0)
+    n_used = tl.load(n_used_ptr)
+    if pid >= n_used:
+        return
+    for row in tl.range(pid, tl.minimum(n_used, max_rows), NUM_BLOCKS):
+        for n in tl.range(0, N, BLOCK_N):
+            o = n + tl.arange(0, BLOCK_N)
+            m = o < N
+            at = out_ptr + row.to(tl.int64) * out_columns + o
+            total = tl.load(at, mask=m).to(tl.float32) + tl.load(
+                block_ptr + row.to(tl.int64) * N + o, mask=m
+            ).to(tl.float32)
+            tl.store(at, total.to(tl.bfloat16), mask=m)
+
+
+def add_used_rows_(out: torch.Tensor, blocks: list[torch.Tensor], n_used: torch.Tensor) -> None:
+    """``out[:n_used] += cat(blocks, dim=1)[:n_used]`` in place, for BF16 rows.
+
+    Args:
+        out: [output_size, columns] BF16 grouped-GEMM output.
+        blocks: BF16 tensors of output_size rows whose widths sum to ``columns``.
+        n_used: scalar int32 CUDA tensor = inclusive_expert_offsets[-1].
+    """
+    max_rows, columns = out.shape
+    assert sum(block.shape[1] for block in blocks) == columns
+    assert all(t.dtype == torch.bfloat16 and t.is_contiguous() for t in (out, *blocks))
+    num_blocks = min(max_rows, 512)
+    start = 0
+    for block in blocks:
+        width = block.shape[1]
+        _add_rows_kernel[(num_blocks,)](
+            out[:, start:],
+            block,
+            n_used,
+            columns,
+            width,
+            max_rows,
+            BLOCK_N=min(triton.next_power_of_2(width), 1024),
+            NUM_BLOCKS=num_blocks,
+        )
+        start += width
+
+
+@triton.jit
 def _swiglu_kernel(
     input_ptr,
     output_ptr,
