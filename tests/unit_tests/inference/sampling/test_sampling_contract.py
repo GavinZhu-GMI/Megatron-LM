@@ -245,7 +245,7 @@ def test_admission_disables_a_top_k_that_keeps_the_whole_vocabulary(top_k, admit
     """
     engine = object.__new__(DynamicInferenceEngine)
     engine.context = SimpleNamespace(
-        config=SimpleNamespace(sampling_backend="torch", num_speculative_tokens=0),
+        config=SimpleNamespace(sampling_backend="torch", num_speculative_tokens=0, lora_slots=None),
         max_sequence_length=16,
         max_tokens=16,
         num_speculative_tokens=0,

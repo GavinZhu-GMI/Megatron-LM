@@ -72,6 +72,9 @@ class InferenceAllGatherDispatcherBase(MoEAllGatherTokenDispatcher):
     # when ranks have unequal token counts.
     _host_valid_tokens_estimate: Optional[int] = None
 
+    # megatron.core.inference.lora_slots.LoRASlots of a model that serves several LoRAs.
+    lora_slots = None
+
     def __init__(self, *args, runs_metadata_sync: bool = True, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._runs_metadata_sync = runs_metadata_sync
@@ -557,6 +560,8 @@ class NVLSAllGatherVDispatcher(InferenceAllGatherDispatcherBase):
         # [S/TP, B, H] -> [S*B/TP, H]
         hidden_states = hidden_states.view(-1, self.hidden_shape[-1])
         self._local_tokens = hidden_states.shape[0]
+        if self.lora_slots is not None:
+            routing_map = self.lora_slots.encode_routing(routing_map, self.config.num_moe_experts)
         self.routing_map = routing_map
         return hidden_states, probs
 

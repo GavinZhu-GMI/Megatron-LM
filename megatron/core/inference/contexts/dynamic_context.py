@@ -981,6 +981,18 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
             self.dynamo_helper.on_kv_blocks_deregistered
         )
 
+        self.lora_slots = inference_config.lora_slots
+        if self.lora_slots is not None:
+            if self.lora_slots.max_tokens < self.max_tokens:
+                raise ValueError(
+                    f"LoRA slots hold {self.lora_slots.max_tokens} tokens per step, "
+                    f"max_tokens is {self.max_tokens}"
+                )
+            if inference_config.enable_prefix_caching:
+                raise ValueError("LoRA slots: the prefix cache does not tell LoRAs apart")
+            if inference_config.num_speculative_tokens:
+                raise ValueError("LoRA slots do not support speculative decoding")
+
         # Track request metadata.
         request_metadata_types = inference_config.request_metadata_types
         if request_metadata_types is None:
@@ -3579,6 +3591,14 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
         self.gpu_view._buf[token_to_input_ids_offset:].copy_(
             self._cpu_bookkeeping_buf[token_to_input_ids_offset:], non_blocking=record_done_event
         )
+
+        if self.lora_slots is not None:
+            real = 0 if self._bookkeeping_no_real_work else n_active
+            self.lora_slots.stage(
+                self.request_metadata["lora_slot"][active_slice][:real],
+                self.request_query_lengths[active_slice][:real],
+                non_blocking=record_done_event,
+            )
 
         # MHA metadata GPU views were already bound to state_data in
         # initialize_attention_state(); the H2D above populates the underlying

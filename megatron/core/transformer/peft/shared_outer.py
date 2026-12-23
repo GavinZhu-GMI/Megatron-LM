@@ -52,6 +52,9 @@ class PackedPerExpertLinear(nn.Module):
     With ``diagonal_blocks=n`` it reads only the n equal diagonal blocks of each weight.
     """
 
+    # [slots, *diagonal_weight().shape] of a model that serves several LoRAs.
+    slot_weight: Optional[torch.Tensor] = None
+
     def __init__(
         self,
         num_local_experts: int,
@@ -103,25 +106,38 @@ class PackedPerExpertLinear(nn.Module):
             m_splits_i32 = torch.tensor(m_splits, device=device, dtype=torch.int32)
         return torch.cumsum(m_splits_i32, dim=0, dtype=torch.int32)
 
+    def diagonal_weight(self) -> torch.Tensor:
+        """The part of the weight that the forward reads: each row's own block, ``[N, out, in/n]``."""
+        rows = self.out_features // self.diagonal_blocks
+        columns = self.in_features // self.diagonal_blocks
+        blocks = [
+            self.weight[:, i * rows : (i + 1) * rows, i * columns : (i + 1) * columns]
+            for i in range(self.diagonal_blocks)
+        ]
+        return blocks[0] if len(blocks) == 1 else torch.cat(blocks, dim=1)
+
     def forward(self, x: torch.Tensor, offs: torch.Tensor) -> list[torch.Tensor]:
         """Apply each expert's weight to its token group; one output per diagonal block.
 
-        ``offs`` holds the end offset of each group (see :meth:`grouped_mm_offsets`).
+        ``offs`` holds the end offset of each group (see :meth:`grouped_mm_offsets`). With LoRA
+        slots the groups are the experts of slot 0, then those of slot 1, and so on.
         """
-        # torch._grouped_mm expects mat2 as [num_groups, K, N]; our weight is
-        # [N_local, out, in] so transpose the last two dims.
         rows = self.out_features // self.diagonal_blocks
         columns = self.in_features // self.diagonal_blocks
-        return [
-            torch._grouped_mm(
-                x[..., i * columns : (i + 1) * columns],
-                self.weight[
-                    :, i * rows : (i + 1) * rows, i * columns : (i + 1) * columns
-                ].transpose(1, 2),
-                offs=offs,
+        outputs = []
+        for i in range(self.diagonal_blocks):
+            row_block = slice(i * rows, (i + 1) * rows)
+            column_block = slice(i * columns, (i + 1) * columns)
+            if self.slot_weight is None:
+                weight = self.weight[:, row_block, column_block]
+            else:
+                weight = self.slot_weight.flatten(0, 1)[:, row_block]
+            # torch._grouped_mm expects mat2 as [num_groups, K, N]; our weight is
+            # [N_local, out, in] so transpose the last two dims.
+            outputs.append(
+                torch._grouped_mm(x[..., column_block], weight.transpose(1, 2), offs=offs)
             )
-            for i in range(self.diagonal_blocks)
-        ]
+        return outputs
 
     def sharded_state_dict(
         self, prefix: str = "", sharded_offsets: Tuple = (), metadata: Optional[Dict] = None
@@ -147,10 +163,16 @@ class _OneGroupForward:
     """
 
     weight: torch.Tensor
+    slot_weight: Optional[torch.Tensor] = None
 
     def forward(self, x: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
         """Apply the ``[out, in]`` weight to the rows of every expert."""
-        return torch._grouped_mm(x, self.weight.t().unsqueeze(0), offs=offs[-1:])
+        if self.slot_weight is None:
+            return torch._grouped_mm(x, self.weight.t().unsqueeze(0), offs=offs[-1:])
+        # One group per LoRA slot: the end of its last expert.
+        experts = offs.shape[0] // self.slot_weight.shape[0]
+        ends = offs[experts - 1 :: experts].contiguous()
+        return torch._grouped_mm(x, self.slot_weight.transpose(1, 2), offs=ends)
 
 
 class _SharedColumnLinear(_OneGroupForward, ColumnParallelLinear):
