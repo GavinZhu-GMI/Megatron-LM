@@ -297,10 +297,6 @@ def test_inference_lora_requires_normalized_projection_input(groups, projection,
     model = nn.Module()
     model.add_module(projection, layer)
     peft = LoRAConfig(target_modules=[projection], dim=2, alpha=2)
-    if implementation == "inference_optimized":
-        with pytest.raises(NotImplementedError, match="inference_optimized"):
-            apply_lora(model, peft, pg_collection=groups, training=False)
-        return
     with torch.no_grad():
         layer.weight.zero_()
         layer.layer_norm_weight.fill_(2)

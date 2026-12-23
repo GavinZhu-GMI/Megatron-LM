@@ -250,7 +250,9 @@ class InferenceLayerNormColumnParallelLinear(TELayerNormColumnParallelLinear):
             x, _ = gather_along_first_dim(x, process_group=self.tp_group)
             return x
 
-    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, None]:
+    def forward(
+        self, x: torch.Tensor
+    ) -> Tuple[Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]], None]:
         """
         Forward pass.
         """
@@ -270,8 +272,12 @@ class InferenceLayerNormColumnParallelLinear(TELayerNormColumnParallelLinear):
 
         if self.tp_size == 1:
             x = _te_rms_norm_kernel(x=x, weight=self.layer_norm_weight, eps=self.eps)
-            x = _apply_linear(x, self.weight, self.config)
-            return x, None
+            out = _apply_linear(x, self.weight, self.config)
+            # Same nesting as TELayerNormColumnParallelLinear: an adapter wrapper reads the
+            # normalized input from it.
+            return ((out, x), None) if self.return_layernorm_output else (out, None)
+
+        assert not self.return_layernorm_output, "the normalized input is returned with TP=1 only"
 
         symm_mem_buffer = self._maybe_allocate_symmetric_buffer(x)
         is_in_fused_mode = (

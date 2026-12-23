@@ -67,6 +67,7 @@ from megatron.core.transformer.moe.token_dispatcher_inference import (
     InferenceAllGatherDispatcherBase,
     NVLSAllGatherVDispatcher,
 )
+from megatron.core.transformer.peft.wrappers import AdapterWrapper
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.transformer.utils import (
     ensure_metadata_has_dp_cp_group,
@@ -101,7 +102,12 @@ except ImportError:
     HAVE_FLASHINFER = False
 
 from megatron.core.inference.moe import ActivationType as McoreActivationType
-from megatron.core.inference.moe import InferenceGroupedGemmBackend, mcore_fused_moe, vllm_fused_moe
+from megatron.core.inference.moe import (
+    GroupedAdapter,
+    InferenceGroupedGemmBackend,
+    mcore_fused_moe,
+    vllm_fused_moe,
+)
 from megatron.core.inference.moe.flashinfer_mxfp8 import (
     FlashInferCutlassMXFP8Weight,
     FlashInferRoutedMXFP8Weight,
@@ -1436,6 +1442,11 @@ class TEGroupedMLP(MegatronModule):
         self.linear_fc1.backward_dw()
 
 
+def _base_linear(linear: torch.nn.Module) -> torch.nn.Module:
+    """The projection that holds the expert weights, inside its adapter wrapper if it has one."""
+    return linear.to_wrap if isinstance(linear, AdapterWrapper) else linear
+
+
 class InferenceGroupedMLP(TEGroupedMLP):
     """Inference-optimized GroupedMLP with GPU-resident offsets.
 
@@ -1552,6 +1563,13 @@ class InferenceGroupedMLP(TEGroupedMLP):
             return McoreActivationType.SWIGLU
         raise ValueError(f"No mcore_fused_moe ActivationType mapping for activation_func={func}")
 
+    def _grouped_adapter(self, name: str) -> Optional[GroupedAdapter]:
+        """The projection's active adapter as the fused kernel calls it, else None."""
+        linear = getattr(self, name)
+        if not isinstance(linear, AdapterWrapper) or linear.active_adapter is None:
+            return None
+        return linear.active_adapter.forward_grouped
+
     @staticmethod
     def _unwrap_mxfp8_weight(weight: object) -> MXFP8Tensor | None:
         """Return the MCore MXFP8 storage carried by a weight, if any."""
@@ -1577,7 +1595,7 @@ class InferenceGroupedMLP(TEGroupedMLP):
         return InferenceGroupedMLP._require_uniform_weight_format(
             (
                 InferenceGroupedMLP._unwrap_mxfp8_weight(
-                    getattr(getattr(self, linear_name), f"weight{expert_index}")
+                    getattr(_base_linear(getattr(self, linear_name)), f"weight{expert_index}")
                 )
                 is not None
                 for linear_name, _ in InferenceGroupedMLP._EXPERT_WEIGHT_GROUPS
@@ -1588,7 +1606,7 @@ class InferenceGroupedMLP(TEGroupedMLP):
 
     def _stack_mxfp8_linear_weight(self, linear_name: str, backend: str) -> MXFP8Tensor:
         """Stack one linear's per-expert MXFP8 weights in canonical layout."""
-        linear = getattr(self, linear_name)
+        linear = _base_linear(getattr(self, linear_name))
         q_list, s_list = [], []
         source_dtype: torch.dtype | None = None
         for i in range(self.num_local_experts):
@@ -1640,7 +1658,7 @@ class InferenceGroupedMLP(TEGroupedMLP):
         elif use_flashinfer:
             require_flashinfer_routed_mxfp8()
         for linear_name, buf_name in InferenceGroupedMLP._EXPERT_WEIGHT_GROUPS:
-            linear = getattr(self, linear_name)
+            linear = _base_linear(getattr(self, linear_name))
             stacked_weight = self._stack_mxfp8_linear_weight(linear_name, backend)
             if use_flashinfer_cutlass:
                 concatenated_weight = prepare_cutlass_mxfp8_weights(stacked_weight)
@@ -1768,11 +1786,13 @@ class InferenceGroupedMLP(TEGroupedMLP):
         - torch.nn.functional.grouped_mm / FlashInfer to use the big tensor directly
         """
         # Get device/dtype from existing TE weights
-        device = self.linear_fc1.weight0.device
-        dtype = self.linear_fc1.weight0.dtype
+        linear_fc1 = _base_linear(self.linear_fc1)
+        linear_fc2 = _base_linear(self.linear_fc2)
+        device = linear_fc1.weight0.device
+        dtype = linear_fc1.weight0.dtype
 
-        fc1_shape = self.linear_fc1.weight0.shape  # [out_features, in_features]
-        fc2_shape = self.linear_fc2.weight0.shape
+        fc1_shape = linear_fc1.weight0.shape  # [out_features, in_features]
+        fc2_shape = linear_fc2.weight0.shape
 
         # Create big contiguous tensors
         _fc1_weight = torch.empty(self.num_local_experts, *fc1_shape, device=device, dtype=dtype)
@@ -1780,8 +1800,8 @@ class InferenceGroupedMLP(TEGroupedMLP):
 
         # Copy existing TE weights into big tensors, then point param.data to the views
         for i in range(self.num_local_experts):
-            fc1_param = getattr(self.linear_fc1, f'weight{i}')
-            fc2_param = getattr(self.linear_fc2, f'weight{i}')
+            fc1_param = getattr(linear_fc1, f'weight{i}')
+            fc2_param = getattr(linear_fc2, f'weight{i}')
 
             # Copy initialized data into contiguous buffer
             _fc1_weight[i].copy_(fc1_param.data)
@@ -1814,13 +1834,13 @@ class InferenceGroupedMLP(TEGroupedMLP):
         # this delays allocator reuse without synchronizing the two streams.
         for linear_name, _ in self._EXPERT_WEIGHT_GROUPS:
             for i in range(self.num_local_experts):
-                weight = getattr(getattr(self, linear_name), f"weight{i}")
+                weight = getattr(_base_linear(getattr(self, linear_name)), f"weight{i}")
                 mxfp8 = self._unwrap_mxfp8_weight(weight)
                 tensors = (mxfp8.data, mxfp8.scale) if mxfp8 is not None else (weight,)
                 for tensor in tensors:
                     if tensor.is_cuda:
                         tensor.record_stream(torch.cuda.current_stream(tensor.device))
-        weight_device = self.linear_fc1.weight0.device
+        weight_device = _base_linear(self.linear_fc1).weight0.device
         if InferenceGroupedMLP._expert_weights_use_mxfp8(self):
             self._build_concatenated_mxfp8_weights()
         else:
@@ -1940,6 +1960,8 @@ class InferenceGroupedMLP(TEGroupedMLP):
             out=NVLSAllGatherVDispatcher._get_rsv_tensor() if self._nvls_dispatcher else None,
             activation_clamp_scale=self._activation_clamp_scale,
             batch_invariant_kwargs=self._batch_invariant_kwargs(),
+            fc1_adapter=self._grouped_adapter("linear_fc1"),
+            fc2_adapter=self._grouped_adapter("linear_fc2"),
         )
         return output, None
 

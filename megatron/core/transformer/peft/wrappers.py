@@ -126,6 +126,11 @@ class AdapterWrapper(nn.Module):
         self._adapter_enabled = False
 
     @property
+    def active_adapter(self) -> Optional[nn.Module]:
+        """The adapter, or None while adapters are disabled."""
+        return self.adapter if self._adapter_enabled else None
+
+    @property
     def config(self):
         """Expose the base configuration to inference's output-head capability checks."""
         return self.to_wrap.config
