@@ -6,6 +6,8 @@ import dataclasses
 import pytest
 import torch
 import torch.nn.functional as F
+from torch.utils._python_dispatch import TorchDispatchMode
+from torch.utils._pytree import tree_leaves
 
 from megatron.core.inference.lora_slots import LoRASlots
 from megatron.core.inference.moe.activations import add_used_rows_
@@ -266,3 +268,53 @@ def test_adapter_blocks_are_added_in_the_used_rows_only(used):
     want[:used] += torch.cat(blocks, dim=1)[:used]
     add_used_rows_(out, blocks, torch.tensor([used], device="cuda", dtype=torch.int32))
     assert torch.equal(out, want)
+
+
+class _WholeBufferOps(TorchDispatchMode):
+    """Records each operator that computes past row ``used`` of a buffer of ``rows`` rows."""
+
+    def __init__(self, rows, used):
+        super().__init__()
+        self.rows = rows
+        self.used = used
+        self.products = 0
+        self.found = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        inputs = tree_leaves((args, kwargs))
+        reads = any(isinstance(a, torch.Tensor) and self.rows in a.shape for a in inputs)
+        if reads and func is torch.ops.aten._grouped_mm.default:
+            self.products += 1
+            if args[2][-1] > self.used:  # the end row of each group
+                self.found.append(str(func))
+        elif reads and not func.is_view:
+            self.found.append(str(func))
+        return func(*args, **(kwargs or {}))
+
+
+@pytest.mark.parametrize("num_slots", [None, 3], ids=["one_lora", "slots"])
+def test_adapter_products_stop_at_the_last_used_row(num_slots):
+    """Catches an adapter operator that computes the worst-case rows of the expert buffer.
+
+    Its output is right and it raises nothing: only the step is several times slower. Covers a
+    LoRA scale of 1; another scale multiplies every row.
+    """
+    Utils.initialize_model_parallel()
+    model_parallel_cuda_manual_seed(123)
+    try:
+        infer = _lora(_model(1, "inference_optimized"), dataclasses.replace(PEFT, alpha=PEFT.dim))
+        if num_slots is not None:
+            LoRASlots(infer, num_slots=num_slots, max_tokens=64)
+        experts = infer.decoder.layers[0].mlp.experts
+        groups = experts.num_local_experts * (num_slots or 1)
+        ends = torch.full((groups,), 5, device="cuda", dtype=torch.int32)
+        ends[0] = 2
+        for linear in (experts.linear_fc1, experts.linear_fc2):
+            adapter = linear.adapter
+            x = torch.randn(1000, 64, device="cuda", dtype=torch.bfloat16)
+            with torch.no_grad(), _WholeBufferOps(rows=1000, used=5) as ops:
+                adapter.forward_grouped(x, ends)
+            assert ops.products >= 2, "the products were not seen"
+            assert not ops.found
+    finally:
+        Utils.destroy_model_parallel()
