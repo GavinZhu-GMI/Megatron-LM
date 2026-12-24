@@ -3594,9 +3594,12 @@ class DynamicInferenceContext(MTPContextMixin, BaseInferenceContext):
 
         if self.lora_slots is not None:
             real = 0 if self._bookkeeping_no_real_work else n_active
+            token_counts = self.request_query_lengths[active_slice][:real]
+            last_only = self.config.materialize_only_last_token_logits
             self.lora_slots.stage(
                 self.request_metadata["lora_slot"][active_slice][:real],
-                self.request_query_lengths[active_slice][:real],
+                token_counts,
+                torch.ones_like(token_counts) if last_only else token_counts,
                 non_blocking=record_done_event,
             )
 
