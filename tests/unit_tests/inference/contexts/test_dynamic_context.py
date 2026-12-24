@@ -2173,8 +2173,12 @@ class TestDynamicContext:
 
     @pytest.mark.internal
     @rounder_override(64)
-    def test_each_step_publishes_the_lora_slot_of_every_active_request(self):
-        """Catches slots that stay behind when requests move to fill a finished one's row."""
+    @pytest.mark.parametrize("last_token_only", [True, False])
+    def test_each_step_publishes_the_lora_slot_of_every_active_request(self, last_token_only):
+        """Catches slots that stay behind when requests move to fill a finished one's row.
+
+        Catches also logit rows counted by token where the output layer gets one per request.
+        """
         ctx = self._get_dynamic_context(
             params_dtype=torch.float32,
             num_layers=2,
@@ -2187,10 +2191,11 @@ class TestDynamicContext:
         )
         steps = []
         ctx.lora_slots = SimpleNamespace(
-            stage=lambda slots, counts, non_blocking: steps.append(
-                (slots.tolist(), counts.tolist())
+            stage=lambda slots, counts, logit_counts, non_blocking: steps.append(
+                (slots.tolist(), counts.tolist(), logit_counts.tolist())
             )
         )
+        ctx.config.materialize_only_last_token_logits = last_token_only
         for request_id, (length, slot) in enumerate([(5, 2), (3, 0), (4, NO_LORA)]):
             ctx.add_request(
                 DynamicInferenceRequest(
@@ -2204,10 +2209,11 @@ class TestDynamicContext:
         ctx.initialize_attention_state()
         ctx.update_requests(torch.tensor([0, 1, 1], dtype=torch.int32), torch.tensor([7, 8, 9]))
         ctx.initialize_attention_state()
-        assert steps[0] == ([2, 0, NO_LORA], [5, 3, 4])
+        logit_counts = [1, 1, 1] if last_token_only else [5, 3, 4]
+        assert steps[0] == ([2, 0, NO_LORA], [5, 3, 4], logit_counts)
         slot_of_request = dict(zip(ctx.request_ids[:2].tolist(), steps[1][0]))
         assert slot_of_request == {1: 0, 2: NO_LORA}
-        assert steps[1][1] == [1, 1]
+        assert steps[1][1:] == ([1, 1], [1, 1])
 
     @pytest.mark.internal
     @rounder_override(64)

@@ -51,6 +51,8 @@ def ep_size(request):
         expert_model_parallel_size=request.param, expert_tensor_parallel_size=1
     )
     model_parallel_cuda_manual_seed(123)
+    # The token count of an earlier test's context would mask these rows as padding.
+    NVLSAllGatherVDispatcher._delete_buffers()
     if request.param == 1:
         InferenceAllGatherDispatcherBase.allocate_valid_tokens_tensor()
     else:
@@ -107,13 +109,14 @@ def _config(ep_size, impl, **kwargs):
     return TransformerConfig(**{**options, **kwargs})
 
 
-def _model(ep_size, impl, **kwargs):
+def _model(ep_size, impl, vocab_size=128, post_process=True, **kwargs):
     config = _config(ep_size, impl, **kwargs)
     return (
         GPTModel(
             config,
             get_gpt_decoder_block_spec(config, use_transformer_engine=impl == "transformer_engine"),
-            vocab_size=128,
+            vocab_size=vocab_size,
+            post_process=post_process,
             max_sequence_length=64,
             position_embedding_type="rope",
             pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
@@ -204,7 +207,12 @@ def test_each_token_of_a_mixed_batch_gets_the_bits_of_its_own_lora(ep_size):
                 slots.store(slot)
             for name, get in modules.items():
                 want[slot, name] = get(left)(x)[0]
-        slots.stage(requests, lengths)
+        with InferenceMode.active():
+            for get in modules.values():
+                # Catches garbage without an error when the engine does not know the slots.
+                with pytest.raises(RuntimeError, match="before any step was staged"):
+                    get(right)(x)
+        slots.stage(requests, lengths, lengths)
         with InferenceMode.active():
             for name, get in modules.items():
                 got = get(right)(x)[0]
@@ -212,6 +220,46 @@ def test_each_token_of_a_mixed_batch_gets_the_bits_of_its_own_lora(ep_size):
                     rows = torch.nonzero(slot_of_row == slot)[:, 0]
                     assert torch.equal(got[rows], want[slot, name][rows]), (name, slot)
                 assert not torch.equal(want[0, name], want[2, name])
+
+
+@pytest.mark.parametrize("last_token_only", [True, False])
+def test_the_output_layer_takes_the_lora_of_each_logit_row(last_token_only):
+    """Catches logit rows read as the step's first tokens: a prompt's row then takes another LoRA.
+
+    The output layer gets the last token of each request, or every token.
+    """
+    Utils.initialize_model_parallel()
+    model_parallel_cuda_manual_seed(123)
+    try:
+        head = dataclasses.replace(PEFT, target_modules=[*PEFT.target_modules, "output_layer"])
+        train = _lora(_model(1, "transformer_engine"), head)
+        infer = _lora(_model(1, "inference_optimized"), head)
+        slots = LoRASlots(infer, num_slots=4, max_tokens=64)
+        requests = torch.tensor([2, NO_LORA, 0, 2, 3, 0], dtype=torch.int32)
+        lengths = torch.tensor([1, 7, 16, 4, 12, 5], dtype=torch.int32)
+        logit_counts = torch.ones_like(lengths) if last_token_only else lengths
+        slot_of_row = torch.repeat_interleave(requests, logit_counts).cuda()
+        # The last 3 rows are padding of a CUDA graph.
+        x = torch.randn(len(slot_of_row) + 3, 1, 64, device="cuda", dtype=torch.bfloat16)
+        want = {}
+        with torch.no_grad(), set_batch_invariant_mode(True, backend="te_native"):
+            for slot in (0, 2, 3, NO_LORA):
+                for parameter in train.output_layer.adapter.parameters():
+                    parameter.normal_(std=0.0 if slot == NO_LORA else 0.1 * (slot + 1))
+                swap_model_weights([train], [infer], refit_method="gloo")
+                if slot != NO_LORA:
+                    slots.store(slot)
+                want[slot] = train.output_layer(x)[0]
+            slots.stage(requests, lengths, logit_counts)
+            with InferenceMode.active():
+                got = infer.output_layer(x)[0]
+        for slot in (0, 2, 3, NO_LORA):
+            rows = torch.nonzero(slot_of_row == slot)[:, 0]
+            assert torch.equal(got[rows], want[slot][rows]), slot
+        assert not torch.equal(want[0], want[2])
+    finally:
+        clear_all_caches()
+        Utils.destroy_model_parallel()
 
 
 @pytest.mark.parametrize(
@@ -245,12 +293,33 @@ def test_slots_that_the_products_cannot_serve_are_refused():
     try:
         with pytest.raises(NotImplementedError, match="inference_optimized"):
             LoRASlots(_lora(_model(1, "transformer_engine")), num_slots=2, max_tokens=64)
-        # The output layer gets one row per request, not per token of the step.
-        head = dataclasses.replace(PEFT, target_modules=[*PEFT.target_modules, "output_layer"])
-        with pytest.raises(NotImplementedError, match="output_layer"):
-            LoRASlots(_lora(_model(1, "inference_optimized"), head), num_slots=2, max_tokens=64)
+        elsewhere = _lora(_model(1, "inference_optimized"))
+        elsewhere.draft = _lora(_model(1, "inference_optimized")).decoder
+        with pytest.raises(NotImplementedError, match="adapter draft"):
+            LoRASlots(elsewhere, num_slots=2, max_tokens=64)
+        head = dataclasses.replace(PEFT, target_modules=["output_layer"])
+        with pytest.raises(ValueError, match="multiples of 8"):
+            odd = _lora(_model(1, "inference_optimized", vocab_size=100), head)
+            LoRASlots(odd, num_slots=2, max_tokens=64)
         with pytest.raises(ValueError, match="1024 groups"):
             LoRASlots(_lora(_model(1, "inference_optimized")), num_slots=256, max_tokens=64)
+    finally:
+        Utils.destroy_model_parallel()
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["first_stage", "multimodal"])
+def test_slots_find_the_language_model(wrapped):
+    """Catches a read of the output layer on a pipeline stage or a wrapper that has none."""
+    Utils.initialize_model_parallel()
+    model_parallel_cuda_manual_seed(123)
+    try:
+        infer = _lora(_model(1, "inference_optimized", post_process=wrapped))
+        model = infer
+        if wrapped:
+            model = torch.nn.Module()
+            model.config, model.language_model = infer.config, infer
+        LoRASlots(model, num_slots=2, max_tokens=64)
+        assert infer.decoder.layers[0].self_attention.linear_proj.adapter.lora_slots is not None
     finally:
         Utils.destroy_model_parallel()
 
