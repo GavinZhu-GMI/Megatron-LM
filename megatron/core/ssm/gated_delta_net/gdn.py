@@ -658,9 +658,10 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         place before replay. Their padded capacity fixes every workspace and
         launch grid independently of the lengths used during graph capture.
         """
+        # The canonical kernels continue a request from its cached state at any token.
         assert (
-            not context.is_chunked_prefill_enabled()
-        ), "GDN dynamic inference does not support chunked prefill."
+            self.config.batch_invariant_mode or not context.is_chunked_prefill_enabled()
+        ), "GDN dynamic inference supports chunked prefill in batch-invariant mode only."
         if self.config.batch_invariant_mode:
             return batch_invariant_mixer.packed_prefill(
                 self, projected, conv_state, ssm_state, context
