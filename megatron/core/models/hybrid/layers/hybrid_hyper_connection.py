@@ -57,7 +57,9 @@ class HyperConnectionHybridLayer(
         if hasattr(layer, 'tp_group'):
             self.tp_group = layer.tp_group
 
-    def create_mcore_cudagraph_manager(self, config: TransformerConfig) -> None:
+    def create_mcore_cudagraph_manager(
+        self, config: TransformerConfig, need_backward: bool = True
+    ) -> None:
         """Keep the existing local-graph ownership on the inner layer.
 
         This wrapper owns TE training graphs only. In particular, inheriting the
