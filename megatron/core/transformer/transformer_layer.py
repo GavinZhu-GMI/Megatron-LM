@@ -651,8 +651,11 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             return get_fp4_context(self.config, self.layer_number - 1)
         return nullcontext()
 
-    def create_mcore_cudagraph_manager(self, config):
-        """Register the transformer layer for cudagraphs."""
+    def create_mcore_cudagraph_manager(self, config, need_backward: bool = True):
+        """Register the transformer layer for cudagraphs.
+
+        `need_backward=False` builds forward-only managers: no `save_for_backward` observer.
+        """
 
         assert self.config.cuda_graph_impl == "local"
 
@@ -665,19 +668,19 @@ class _TransformerLayer(GraphableMegatronModule, BaseTransformerLayer, TwoStageA
             not self.config.cuda_graph_modules
             and self.config.inference_cuda_graph_scope != InferenceCudaGraphScope.block
         ):
-            self.cudagraph_manager = CudaGraphManager(config)
+            self.cudagraph_manager = CudaGraphManager(config, need_backward=need_backward)
         elif (
             CudaGraphModule.attn in self.config.cuda_graph_modules
             and self.submodules_config.self_attention != IdentityOp
         ):
-            self.cudagraph_manager = CudaGraphManager(config)
+            self.cudagraph_manager = CudaGraphManager(config, need_backward=need_backward)
         elif (
             CudaGraphModule.mlp in self.config.cuda_graph_modules
             and self.submodules_config.mlp != IdentityOp
         ):
             # Cudagraphing MoE layers is handled by MoETransformerLayer.
             assert not self.is_moe_layer
-            self.cudagraph_manager = CudaGraphManager(config)
+            self.cudagraph_manager = CudaGraphManager(config, need_backward=need_backward)
 
     @staticmethod
     def _get_layer_offset(config: TransformerConfig):
@@ -2270,7 +2273,7 @@ class MoETransformerLayer(TransformerLayer):
         else:
             raise ValueError(f"Unknown MoE cudagraph mode: {mode}, expected 'full' or 'partial'")
 
-    def create_mcore_cudagraph_manager(self, config):
+    def create_mcore_cudagraph_manager(self, config, need_backward: bool = True):
         """
         Initializes the CUDA graph manager(s) for the MoE layer.
 
@@ -2278,6 +2281,8 @@ class MoETransformerLayer(TransformerLayer):
         can configure multiple graph managers if partial CUDA graphs are enabled via
         `cuda_graph_modules`. This allows capturing the static parts of the MoE pass
         while leaving the expert computation to execute eagerly.
+
+        `need_backward=False` builds forward-only managers: no `save_for_backward` observer.
         """
 
         assert self.config.cuda_graph_impl == "local"
@@ -2288,11 +2293,16 @@ class MoETransformerLayer(TransformerLayer):
             not self.config.cuda_graph_modules
             and self.config.inference_cuda_graph_scope != InferenceCudaGraphScope.block
         ) or CudaGraphModule.moe in self.config.cuda_graph_modules:
-            self.cudagraph_manager = CudaGraphManager(config)
+            self.cudagraph_manager = CudaGraphManager(config, need_backward=need_backward)
         elif (
             CudaGraphModule.moe_router in self.config.cuda_graph_modules
             or CudaGraphModule.moe_preprocess in self.config.cuda_graph_modules
         ):
+            if not need_backward:
+                raise NotImplementedError(
+                    "The moe_router and moe_preprocess scopes capture training graphs; "
+                    "need_backward=False is not supported with them."
+                )
             self.transition_cudagraph_scope('partial')
 
     def _resolve_token_dispatcher_attr(self, attr_name: str) -> tuple[Any, str]:
