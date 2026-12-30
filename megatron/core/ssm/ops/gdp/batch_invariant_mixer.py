@@ -30,8 +30,8 @@ from megatron.core.transformer.custom_layers.batch_invariant_kernels import mean
 _CONV_MAX_ELEMENTS = 2**32
 
 
-def validate_config(mixer) -> None:
-    """Reject configurations without a shared, supported forward contract."""
+def validate_kernel_config(mixer) -> None:
+    """Reject what the canonical kernels serve for no layer that calls them."""
     config = mixer.config
     # gdp_backend does not apply: the canonical path runs its own kernels.
     if config.fp8 or config.fp4:
@@ -40,6 +40,11 @@ def validate_config(mixer) -> None:
         raise NotImplementedError("Canonical GDP currently requires CP=1")
     if mixer.d_conv != 4:
         raise NotImplementedError("Canonical GDP currently supports convolution width four")
+
+
+def validate_config(mixer) -> None:
+    """Reject configurations without a shared, supported forward contract."""
+    validate_kernel_config(mixer)
     if mixer.recompute_in_proj or mixer.recompute_qkv or mixer.offload_gdp_qkv:
         raise NotImplementedError(
             "Canonical GDP supports whole-layer checkpointing, not selective GDP offload/recompute"
@@ -208,7 +213,14 @@ def _prepare(
         mixer.d_state,
         mixer.headdim,
     )
-    value, key, query = torch.split(x, [r * h * w, r * groups * d, groups * d], dim=-1)
+    widths = {"value": r * h * w, "key": r * groups * d, "query": groups * d}
+    sections = dict(
+        zip(
+            mixer.conv_sections,
+            torch.split(x, [widths[name] for name in mixer.conv_sections], dim=-1),
+        )
+    )
+    value, key, query = sections["value"], sections["key"], sections["query"]
     q = _l2_norm(query.reshape(b, t, groups, d).contiguous())
     k = _l2_norm(key.reshape(b, t, r, groups, d).contiguous())
     if h != groups:
