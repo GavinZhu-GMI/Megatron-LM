@@ -192,7 +192,7 @@ class HyperConnectionTransformerLayer(
         """
         return False
 
-    def create_mcore_cudagraph_manager(self, config):
+    def create_mcore_cudagraph_manager(self, config, need_backward: bool = True):
         """Create only CUDA graph managers compatible with this mHC layer."""
         # The first call comes from GraphableMegatronModule before TransformerLayer has
         # constructed self.mlp and set self.is_moe_layer.
@@ -214,7 +214,7 @@ class HyperConnectionTransformerLayer(
             ):
                 return
 
-        super().create_mcore_cudagraph_manager(config)
+        super().create_mcore_cudagraph_manager(config, need_backward=need_backward)
 
     def _read_residual_connection(
         self,

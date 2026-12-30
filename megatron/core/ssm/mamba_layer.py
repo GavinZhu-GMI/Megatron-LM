@@ -175,8 +175,11 @@ class MambaLayer(TECudaGraphMambaLayerMixin, GraphableMegatronModule, TwoStageAt
         self.mamba_bda = build_module(submodules.mamba_bda)
         self.bias_dropout_add_exec_handler = torch.enable_grad
 
-    def create_mcore_cudagraph_manager(self, config):
-        """Register the mamba layer for cudagraphs."""
+    def create_mcore_cudagraph_manager(self, config, need_backward: bool = True):
+        """Register the mamba layer for cudagraphs.
+
+        `need_backward=False` builds forward-only managers: no `save_for_backward` observer.
+        """
         assert self.config.cuda_graph_impl == "local"
 
         from megatron.core.transformer.cuda_graphs import CudaGraphManager
@@ -185,7 +188,7 @@ class MambaLayer(TECudaGraphMambaLayerMixin, GraphableMegatronModule, TwoStageAt
             not self.config.cuda_graph_modules
             and self.config.inference_cuda_graph_scope != InferenceCudaGraphScope.block
         ) or CudaGraphModule.mamba in self.config.cuda_graph_modules:
-            self.cudagraph_manager = CudaGraphManager(config)
+            self.cudagraph_manager = CudaGraphManager(config, need_backward=need_backward)
 
     def mamba_state_shapes_per_request(self) -> Tuple[Tuple[int], Tuple[int]]:
         """Returns the Mamba conv and ssm states shapes per request."""

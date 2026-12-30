@@ -809,14 +809,15 @@ class HybridModel(LanguageModule, GraphableMegatronModule):
             return super().__call__(*args, **kwargs)[0]
         return super().__call__(*args, **kwargs)
 
-    def create_mcore_cudagraph_manager(self, config):
-        """
-        Create the cudagraph manager for the full iteration inference scope
+    def create_mcore_cudagraph_manager(self, config, need_backward: bool = True):
+        """Create the cudagraph manager for the full iteration inference scope.
+
+        `need_backward=False` builds forward-only managers: no `save_for_backward` observer.
         """
         if config.inference_cuda_graph_scope == InferenceCudaGraphScope.block:
             from megatron.core.transformer.cuda_graphs import CudaGraphManager
 
-            self.cudagraph_manager = CudaGraphManager(config)
+            self.cudagraph_manager = CudaGraphManager(config, need_backward=need_backward)
 
     def build_schedule_plan(
         self,
