@@ -656,3 +656,93 @@ def test_vl_mapping_splits_only_language_blocks():
             registry.megatron_to_hf_lookup(name).hf_param
             == vision.megatron_to_hf_lookup(name).hf_param
         )
+
+
+# =====================================================================
+# Tests for text_only_pretrained (language checkpoint of a VL model)
+# =====================================================================
+
+
+def _write_vl_checkpoint(path, hf_config):
+    """Write a config.json and a safetensors file with one key of each namespace."""
+    import json
+
+    from safetensors.torch import save_file
+
+    (path / "config.json").write_text(json.dumps(hf_config.to_dict()))
+    tensors = {
+        "model.language_model.embed_tokens.weight": torch.arange(12.0).reshape(3, 4),
+        "model.language_model.layers.0.linear_attn.A_log": torch.arange(4.0),
+        "lm_head.weight": torch.arange(12.0).reshape(3, 4) + 20,
+        "mtp.fc.weight": torch.arange(4.0).reshape(2, 2) + 40,
+        "model.visual.patch_embed.proj.weight": torch.ones(2, 2),
+    }
+    save_file(tensors, str(path / "model.safetensors"))
+    return tensors
+
+
+@pytest.mark.parametrize(("bridge_class", "moe"), _BRIDGE_CASES, ids=_BRIDGE_IDS)
+def test_text_only_keeps_language_and_mtp_weights_and_drops_vision(
+    bridge_class, moe, tmp_path, monkeypatch
+):
+    """Catches a projection that drops the MTP head, keeps the vision tower, or reads tensors early."""
+    from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource
+
+    hf_config = _qwen35_vl_config(moe=moe, tie_word_embeddings=True)
+    hf_config.text_config.tie_word_embeddings = False
+    tensors = _write_vl_checkpoint(tmp_path, hf_config)
+    pretrained = PreTrainedCausalLM(tmp_path, device="cpu", torch_dtype=torch.float32)
+    pretrained.config = hf_config
+    pretrained._tokenizer = tokenizer = object()
+    loaded = []
+    original_load = SafeTensorsStateSource.load_tensors
+
+    def record_load(source, keys):
+        loaded.extend(keys)
+        return original_load(source, keys)
+
+    monkeypatch.setattr(SafeTensorsStateSource, "load_tensors", record_load)
+
+    text = bridge_class().text_only_pretrained(pretrained)
+
+    assert loaded == []
+    # A tokenizer set on the VL wrapper stays the text view's.
+    assert text._tokenizer is tokenizer
+    assert text.config.architectures == ["Qwen3_5MoeForCausalLM" if moe else "Qwen3_5ForCausalLM"]
+    # tie_word_embeddings comes from the top-level VL config.
+    assert text.config.tie_word_embeddings is True
+    source = text.state.source
+    # The key map is built once: a tensor lookup rebuilds nothing.
+    assert source.key_to_filename_map is source.key_to_filename_map
+    assert source.get_all_keys() is source.get_all_keys()
+    assert set(source.get_all_keys()) == {
+        "model.embed_tokens.weight",
+        "model.layers.0.linear_attn.A_log",
+        "lm_head.weight",
+        "mtp.fc.weight",
+    }
+    read = source.load_tensors(["model.layers.0.linear_attn.A_log", "mtp.fc.weight"])
+    torch.testing.assert_close(
+        read["model.layers.0.linear_attn.A_log"],
+        tensors["model.language_model.layers.0.linear_attn.A_log"],
+    )
+    torch.testing.assert_close(read["mtp.fc.weight"], tensors["mtp.fc.weight"])
+
+
+@pytest.mark.parametrize("moe", [False, True], ids=_BRIDGE_IDS)
+@pytest.mark.parametrize("text_only", [False, True])
+def test_auto_bridge_text_only_selects_the_text_model_config(moe, text_only, tmp_path):
+    """Catches text_only=True still building the VL model config (and with it the vision tower)."""
+    from megatron.bridge import AutoBridge
+    from megatron.bridge.models.qwen.qwen35.modeling.model_config import Qwen35HybridModelConfig
+
+    hf_config = _qwen35_vl_config(moe=moe)
+    _write_vl_checkpoint(tmp_path, hf_config)
+
+    bridge = AutoBridge.from_hf_pretrained(str(tmp_path), text_only=text_only)
+    model_config = bridge.get_model_config()
+
+    assert type(model_config) is (Qwen35HybridModelConfig if text_only else Qwen35VLModelConfig)
+    assert model_config.hf_model_text_only is text_only
+    assert model_config.mtp_num_layers == 1
+    assert model_config.position_embedding_type == ("rope" if text_only else "mrope")

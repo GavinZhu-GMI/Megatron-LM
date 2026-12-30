@@ -32,6 +32,7 @@ This port provides two builder-backed bridges:
   Reference: https://huggingface.co/Qwen/Qwen3.6-35B-A3B
 """
 
+import copy
 import logging
 from typing import Any
 
@@ -46,6 +47,8 @@ from megatron.bridge.conversion.param_mapping import (
     ReplicatedMapping,
 )
 from megatron.bridge.conversion.utils import moe_experts_stored_packed
+from megatron.bridge.hf_pretrained.causal_lm import PreTrainedCausalLM
+from megatron.bridge.hf_pretrained.state import SafeTensorsStateSource, StateDict
 from megatron.bridge.models.qwen.qwen35.modeling.hybrid import qwen35_hybrid_mappings
 from megatron.bridge.models.qwen.qwen35.modeling.hybrid_model import (
     Qwen35VLHybridModel,
@@ -124,6 +127,106 @@ def _qwen35_vl_hf_config(
             )
         },
     }
+
+
+_VL_LANGUAGE_PREFIX = "model.language_model."
+_VL_VISION_PREFIX = "model.visual."
+_TEXT_LANGUAGE_PREFIX = "model."
+
+
+class _Qwen35TextStateSource(SafeTensorsStateSource):
+    """Lazy standalone text namespace over a VL checkpoint.
+
+    Language weights move from ``model.language_model.`` to ``model.``; the vision tower is
+    excluded; top-level weights (``lm_head.weight``, ``mtp.*``) keep their names.
+    """
+
+    def __init__(self, source: SafeTensorsStateSource):
+        super().__init__(
+            source.model_name_or_path, revision=source.revision, hub_kwargs=source.hub_kwargs
+        )
+        self._vl_source = source
+
+    @property
+    def key_to_filename_map(self) -> dict[str, str]:
+        """Preserve source shard filenames while excluding vision weights."""
+        if self._key_to_filename_map_cache is None:
+            self._key_to_filename_map_cache = {
+                self._text_key(key): filename
+                for key, filename in self._vl_source.key_to_filename_map.items()
+                if not key.startswith(_VL_VISION_PREFIX)
+            }
+        return self._key_to_filename_map_cache
+
+    @staticmethod
+    def _text_key(key: str) -> str:
+        if key.startswith(_VL_LANGUAGE_PREFIX):
+            return _TEXT_LANGUAGE_PREFIX + key.removeprefix(_VL_LANGUAGE_PREFIX)
+        return key
+
+    def load_tensors(self, keys_to_load: list[str]) -> dict[str, torch.Tensor]:
+        """Read only the requested tensors from the original VL shards."""
+        source_keys = [
+            (
+                _VL_LANGUAGE_PREFIX + key.removeprefix(_TEXT_LANGUAGE_PREFIX)
+                if key.startswith(_TEXT_LANGUAGE_PREFIX)
+                else key
+            )
+            for key in keys_to_load
+        ]
+        return {
+            self._text_key(key): value
+            for key, value in self._vl_source.load_tensors(source_keys).items()
+        }
+
+
+def _qwen35_text_only_pretrained(
+    hf_pretrained: PreTrainedCausalLM, text_architecture: str
+) -> PreTrainedCausalLM:
+    """Project a Qwen3.5 VL checkpoint to the standalone text architecture ``text_architecture``."""
+    config = copy.deepcopy(hf_pretrained.config.text_config)
+    config.architectures = [text_architecture]
+    # For VLMs, tie_word_embeddings lives on the top-level config, not text_config.
+    config.tie_word_embeddings = getattr(hf_pretrained.config, "tie_word_embeddings", False)
+    if hasattr(config, "auto_map"):
+        del config.auto_map
+    kwargs = dict(hf_pretrained.init_kwargs)
+    if kwargs.get("subfolder"):
+        raise ValueError(
+            "text_only=True requires a local model directory or a checkpoint without subfolder."
+        )
+    revision = getattr(hf_pretrained.config, "_commit_hash", None) or kwargs.get("revision")
+    if revision is not None:
+        kwargs["revision"] = revision
+    text = PreTrainedCausalLM(
+        hf_pretrained.model_name_or_path,
+        device=hf_pretrained.device,
+        torch_dtype=hf_pretrained.torch_dtype,
+        trust_remote_code=hf_pretrained.trust_remote_code,
+        **kwargs,
+    )
+    text.config = config
+    text._text_only = True
+    text._state_dict_accessor = StateDict(
+        _Qwen35TextStateSource(
+            SafeTensorsStateSource(
+                hf_pretrained.model_name_or_path,
+                revision=revision,
+                hub_kwargs={
+                    key: kwargs[key]
+                    for key in ("token", "cache_dir", "local_files_only", "force_download")
+                    if key in kwargs
+                },
+            )
+        )
+    )
+    for attr in ("_tokenizer", "_generation_config"):
+        if hasattr(hf_pretrained, attr):
+            setattr(text, attr, getattr(hf_pretrained, attr))
+    text._processor = None
+    text._image_processor = None
+    text.custom_file_patterns = []
+    return text
 
 
 def _get_vision_mappings():
@@ -257,6 +360,10 @@ class Qwen35VLMoEBridge(MegatronModelBridge):
             model_config, Qwen35MoEBridge.megatron_to_hf_config(model_config), cls
         )
 
+    def text_only_pretrained(self, hf_pretrained: PreTrainedCausalLM) -> PreTrainedCausalLM:
+        """Select the language checkpoint, MTP head included, for the MoE text bridge."""
+        return _qwen35_text_only_pretrained(hf_pretrained, Qwen35MoEBridge.SOURCE_NAME)
+
     def mapping_registry(self) -> MegatronMappingRegistry:
         """
         Return parameter mappings for Qwen3.5 and Qwen3.6 VL MoE models.
@@ -367,6 +474,10 @@ class Qwen35VLBridge(MegatronModelBridge):
         return _qwen35_vl_hf_config(
             model_config, Qwen35Bridge.megatron_to_hf_config(model_config), cls
         )
+
+    def text_only_pretrained(self, hf_pretrained: PreTrainedCausalLM) -> PreTrainedCausalLM:
+        """Select the language checkpoint, MTP head included, for the dense text bridge."""
+        return _qwen35_text_only_pretrained(hf_pretrained, Qwen35Bridge.SOURCE_NAME)
 
     def mapping_registry(self) -> MegatronMappingRegistry:
         """
