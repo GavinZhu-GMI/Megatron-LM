@@ -84,25 +84,30 @@ def _exact(got: torch.Tensor, want: torch.Tensor):
     assert differing == 0, f"{differing} of {want.numel()} values differ"
 
 
-def _prefill_then_decode(gdn, hidden_states, prefill_tokens: int) -> torch.Tensor:
-    """The layer's output for one request, [tokens, 1, hidden], served as dynamic inference
-    serves it: one packed prefill of the first tokens, then one decode step a token."""
-    tokens = hidden_states.shape[0]
-    conv_shape, ssm_shape = gdn.mamba_state_shapes_per_request()
-    conv_state = torch.zeros(4, *conv_shape, device="cuda", dtype=torch.bfloat16)
-    ssm_state = torch.zeros(4, *ssm_shape, device="cuda", dtype=torch.float32)
-    slot = torch.tensor([2], device="cuda", dtype=torch.int32)
-    zeros = torch.zeros(prefill_tokens, device="cuda", dtype=torch.int32)
-    context = SimpleNamespace(
-        is_chunked_prefill_enabled=lambda: False,
+def _prefill_context(tokens: int, chunked: bool) -> SimpleNamespace:
+    zeros = torch.zeros(tokens, device="cuda", dtype=torch.int32)
+    return SimpleNamespace(
+        is_chunked_prefill_enabled=lambda: chunked,
         mamba_metadata=SimpleNamespace(
-            cu_seqlens=torch.tensor([0, prefill_tokens], device="cuda", dtype=torch.int32),
-            batch_indices_prefill=slot,
+            cu_seqlens=torch.tensor([0, tokens], device="cuda", dtype=torch.int32),
+            batch_indices_prefill=torch.tensor([2], device="cuda", dtype=torch.int32),
             intermediate_ssm_out=None,
             conv_seq_idx=zeros,
             conv_seq_start=zeros,
         ),
     )
+
+
+def _prefill_then_decode(gdn, hidden_states, prefill_tokens: int, cuts=()) -> torch.Tensor:
+    """The layer's output for one request, [tokens, 1, hidden], served as dynamic inference
+    serves it: a packed prefill of the first tokens, in one piece or cut at `cuts` as chunked
+    prefill cuts it, then one decode step a token."""
+    tokens = hidden_states.shape[0]
+    conv_shape, ssm_shape = gdn.mamba_state_shapes_per_request()
+    conv_state = torch.zeros(4, *conv_shape, device="cuda", dtype=torch.bfloat16)
+    ssm_state = torch.zeros(4, *ssm_shape, device="cuda", dtype=torch.float32)
+    slot = torch.tensor([2], device="cuda", dtype=torch.int32)
+    edges = [0, *cuts, prefill_tokens]
     projected, _ = gdn.in_proj(hidden_states)
     with (
         patch.object(
@@ -112,7 +117,15 @@ def _prefill_then_decode(gdn, hidden_states, prefill_tokens: int) -> torch.Tenso
             batch_invariant_mixer, "decode", wraps=batch_invariant_mixer.decode
         ) as canonical_decode,
     ):
-        outputs = [gdn.ssm_prefill(projected[:prefill_tokens], conv_state, ssm_state, context)]
+        outputs = [
+            gdn.ssm_prefill(
+                projected[start:end],
+                conv_state,
+                ssm_state,
+                _prefill_context(end - start, chunked=bool(cuts)),
+            )
+            for start, end in zip(edges, edges[1:])
+        ]
         for token in projected[prefill_tokens:]:
             outputs.append(
                 gdn.ssm_decode(
@@ -120,7 +133,7 @@ def _prefill_then_decode(gdn, hidden_states, prefill_tokens: int) -> torch.Tenso
                 ).transpose(0, 1)
             )
     # Without these the serving ran the FLA kernels.
-    assert canonical_prefill.call_count == 1
+    assert canonical_prefill.call_count == len(edges) - 1
     assert canonical_decode.call_count == tokens - prefill_tokens
     served, _ = gdn.out_proj(torch.cat(outputs, dim=0))
     return served
@@ -179,6 +192,32 @@ class TestBatchInvariantGatedDeltaNet:
             canonical.eval()
             served = _prefill_then_decode(canonical, hidden_states[:, :1], prefill_tokens=20)
         _exact(served, trained[:, :1])
+
+    @pytest.mark.parametrize("cuts", [(64, 128), (37, 100)])
+    def test_a_chunked_prefill_gives_the_bits_of_one_prefill(self, cuts):
+        """Catches a prefill that loses the convolution tail or the recurrent state between two
+        chunks, and one whose bits depend on where a chunk ends: on the kernels' 64-token blocks
+        and inside them."""
+        _, canonical = self._fla_and_canonical()
+        hidden_states = torch.randn(150, 1, canonical.hidden_size, device="cuda").bfloat16()
+        with torch.no_grad():
+            trained, _ = canonical(hidden_states)
+            canonical.eval()
+            served = _prefill_then_decode(canonical, hidden_states, prefill_tokens=140, cuts=cuts)
+        _exact(served, trained)
+
+    def test_the_fla_kernels_refuse_a_chunked_prefill(self):
+        """Catches the refusal lifted for the kernels that were not compared in chunks."""
+        fla, _ = self._fla_and_canonical()
+        fla.eval()
+        conv_shape, ssm_shape = fla.mamba_state_shapes_per_request()
+        with pytest.raises(AssertionError, match="batch-invariant mode only"):
+            fla.ssm_prefill(
+                torch.zeros(8, 1, 1, device="cuda"),
+                torch.zeros(4, *conv_shape, device="cuda", dtype=torch.bfloat16),
+                torch.zeros(4, *ssm_shape, device="cuda"),
+                _prefill_context(8, chunked=True),
+            )
 
     def test_a_rows_gradient_does_not_depend_on_the_batch(self):
         """Catches a backward of the layer whose result for a row changes with the other rows."""
