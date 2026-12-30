@@ -253,6 +253,9 @@ class GatedDeltaProductMixer(SSMDynamicInferenceMixin, MegatronModule, TwoStageA
         name: Module instance name passed top-down from its parent module.
     """
 
+    # The order of the causal convolution's channels, which the canonical kernels' adapter reads.
+    conv_sections = ("value", "key", "query")
+
     def estimate_flops(
         self,
         *,

@@ -5,6 +5,7 @@
 # This source code is licensed under the Apache license found in the
 # LICENSE file in the root directory of this source tree.
 
+from dataclasses import dataclass
 from functools import partial
 from typing import Optional
 
@@ -40,10 +41,13 @@ from megatron.core.ssm.ops.common.causal_conv1d_varlen import (
     causal_conv1d_varlen_fn,
 )
 from megatron.core.ssm.ops.gdp import (
+    batch_invariant_mixer,
     chunk_gated_delta_product_varlen,
     fused_recurrent_gated_delta_rule_update,
 )
+from megatron.core.ssm.ops.gdp.batch_invariant import GDPCache
 from megatron.core.ssm.ssm_inference import SSMDynamicInferenceMixin
+from megatron.core.transformer import TransformerConfig
 from megatron.core.utils import get_pg_size, nvtx_range_pop, nvtx_range_push
 
 
@@ -76,7 +80,34 @@ def get_parameter_local_cp_headwise(
     return param[slices]
 
 
+@dataclass
+class _CanonicalGeometry:
+    """What the canonical kernels' adapter reads of a layer's geometry at CP 1."""
+
+    group: torch.distributed.ProcessGroup
+    helper: "GatedDeltaNet"
+    nheads: int
+    ngroups: int
+
+
 class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
+    # The order of the causal convolution's channels, which the canonical kernels' adapter reads.
+    conv_sections = ("query", "key", "value")
+
+    def __init__(self, config: TransformerConfig, *args, **kwargs):
+        super().__init__(config, *args, **kwargs)
+        if config.batch_invariant_mode:
+            batch_invariant_mixer.validate_kernel_config(self)
+            if self.gdn_pre_gated_delta_rule_fusion or config.gdn_gated_output_norm_fusion:
+                raise NotImplementedError("Batch-invariant GDN runs without the GDN fusions")
+            # The canonical kernels fix these three; another choice would be dropped silently.
+            if not self.use_qk_l2norm:
+                raise NotImplementedError("Batch-invariant GDN L2-normalizes the query and key")
+            if self.activation not in ("silu", "swish"):
+                raise NotImplementedError("Batch-invariant GDN convolves with SiLU")
+            if self.recompute_norm_out:
+                raise NotImplementedError("Batch-invariant GDN does not recompute gdn_norm_out")
+
     # pylint: disable=missing-class-docstring
     def estimate_flops(
         self,
@@ -166,6 +197,63 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         )
         self.gated_delta_rule = self.core_attention
 
+    # ------------------------------------------------------------------
+    # What batch_invariant_mixer reads of the layer that calls it: the canonical
+    # kernels serve training, prefill and decode with one recurrence.
+    # ------------------------------------------------------------------
+    @property
+    def d_conv(self) -> int:
+        return self.conv_kernel_dim
+
+    @property
+    def d_state(self) -> int:
+        return self.key_head_dim
+
+    @property
+    def headdim(self) -> int:
+        return self.value_head_dim
+
+    @property
+    def nheads_local_cp(self) -> int:
+        return self.num_v_heads_local_tp
+
+    def get_conv1d_weight(self) -> torch.Tensor:
+        return self.conv1d.weight
+
+    def get_conv1d_bias(self) -> torch.Tensor | None:
+        return self.conv1d.bias
+
+    def _resolve_runtime_cp(self, packed_seq_params: PackedSeqParams | None) -> _CanonicalGeometry:
+        return _CanonicalGeometry(
+            group=resolve_cp_group(self.pg_collection.cp, packed_seq_params),
+            helper=self,
+            nheads=self.num_v_heads_local_tp,
+            ngroups=self.num_k_heads_local_tp,
+        )
+
+    def _preprocess(self, projected: torch.Tensor, *, runtime_cp: _CanonicalGeometry):
+        """Split the (l, b, proj_dim) projection into the output gate, the convolution's
+        input and the two recurrence gates, batch first."""
+        qkv, gate, beta, alpha = torch.split(
+            projected.transpose(0, 1), self._get_feat_dim_split(1), dim=-1
+        )
+        return gate, qkv, torch.cat([beta, alpha], dim=-1)
+
+    def _compute_gating(self, ba: torch.Tensor, backend: str, *, runtime_cp: _CanonicalGeometry):
+        """The write strength and the log decay, in FP32."""
+        beta, alpha = torch.chunk(ba, 2, dim=-1)
+        g = -self.A_log.float().exp() * F.softplus(alpha.float() + self.dt_bias.float())
+        return beta.float().sigmoid(), g
+
+    def _postprocess(
+        self, core_attn_out, gate, packed_seq_params=None, *, runtime_cp: _CanonicalGeometry
+    ):
+        """Gated output norm of the (b, l, h, p) recurrence output, returned as (l, b, d)."""
+        batch, seq_len = core_attn_out.shape[:2]
+        gate = gate.reshape(batch, seq_len, -1, self.value_head_dim)
+        y = self._apply_gated_norm(core_attn_out, gate)
+        return y.reshape(batch, seq_len, -1).transpose(0, 1).contiguous()
+
     def _get_feat_dim_split(self, cp_size: int) -> tuple[int, int, int, int]:
         """Return projection split sizes for the runtime head-parallel CP size."""
         self._validate_runtime_cp_size(cp_size)
@@ -239,6 +327,15 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         assert (
             inference_context is None and not InferenceMode.is_active()
         ), "Two-stage GDN execution is training-only; inference is dispatched by forward()."
+
+        if self.config.batch_invariant_mode:
+            packed = packed_seq_params is not None and packed_seq_params.qkv_format == 'thd'
+            return batch_invariant_mixer.chunk_forward(
+                self,
+                hidden_states,
+                packed_seq_params=packed_seq_params if packed else None,
+                runtime_cp=self._resolve_runtime_cp(packed_seq_params),
+            )
 
         cp_group = resolve_cp_group(self.pg_collection.cp, packed_seq_params)
         cp_size = get_pg_size(cp_group)
@@ -436,18 +533,11 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
 
         if inference_context is not None:
             if inference_context.is_dynamic_batching():
-                if self.gdn_backend != "fla":
+                if self.gdn_backend != "fla" and not self.config.batch_invariant_mode:
                     raise ValueError(
-                        "GDN dynamic inference requires gdn_kernel_backend='fla' because "
-                        "only the FLA recurrent kernels are supported."
+                        "GDN dynamic inference requires gdn_kernel_backend='fla' or "
+                        "batch-invariant mode: the other backends have no recurrent kernels."
                     )
-                assert not self.config.batch_invariant_mode, (
-                    "GatedDeltaNet dynamic inference does not support batch-invariant mode. "
-                    "For batch-invariant GDN, use GatedDeltaProductMixer with "
-                    "gdp_num_householder=1 (the Mamba 'M' layer of "
-                    "gated_delta_product_stack_spec for training and "
-                    "gated_delta_product_inference_stack_spec for serving)."
-                )
                 assert (
                     get_pg_size(resolve_cp_group(self.pg_collection.cp, packed_seq_params)) == 1
                 ), "Context parallelism is not supported for GDN dynamic inference."
@@ -490,6 +580,18 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
 
     def mamba_state_shapes_per_request(self) -> tuple[tuple[int, ...], tuple[int, ...]]:
         """Return the TP-local convolution and delta-rule cache shapes."""
+        if self.config.batch_invariant_mode:
+            return (
+                (self.conv_dim_local_tp, self.conv_kernel_dim),
+                (
+                    GDPCache.storage_size(
+                        self.num_v_heads_local_tp,
+                        self.key_head_dim,
+                        self.value_head_dim,
+                        self.config.gdp_batch_invariant_block_size,
+                    ),
+                ),
+            )
         return (
             (self.conv_dim_local_tp, self.conv_kernel_dim),
             (self.num_v_heads_local_tp, self.key_head_dim, self.value_head_dim),
@@ -516,6 +618,10 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
             intermediate_conv_state is None and intermediate_ssm_state is None
         ), "GDN speculative decoding state capture is not supported."
         assert replay_context is None, "ReplaySSM supports only Mamba-2 mixers."
+        if self.config.batch_invariant_mode:
+            return batch_invariant_mixer.decode(
+                self, projected, conv_state, ssm_state, batch_indices
+            )
 
         qkv, gate, beta, alpha = self._split_projection(projected, batch, seq_len, cp_size=1)
         qkv = causal_conv1d_update(
@@ -555,6 +661,10 @@ class GatedDeltaNet(SSMDynamicInferenceMixin, _GDNBase):
         assert (
             not context.is_chunked_prefill_enabled()
         ), "GDN dynamic inference does not support chunked prefill."
+        if self.config.batch_invariant_mode:
+            return batch_invariant_mixer.packed_prefill(
+                self, projected, conv_state, ssm_state, context
+            )
         metadata = context.mamba_metadata
         cu_seqlens = metadata.cu_seqlens
         batch_indices = metadata.batch_indices_prefill

@@ -87,7 +87,7 @@ def _make_canonical_mixer(
     )
     # Batch-invariant GDN is this mixer with one update (gdp_num_householder=1), built
     # from the 'M' layer of gated_delta_product_stack_spec or its inference variant.
-    # The separate GatedDeltaNet layer ('G') keeps its FLA kernels and rejects this mode.
+    # The separate GatedDeltaNet layer ('G') calls the same canonical kernels in this mode.
     mixer = (
         GatedDeltaProductMixer(
             cfg,
